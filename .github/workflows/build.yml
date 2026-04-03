@@ -1,0 +1,137 @@
+name: Build Installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:       # 允许手动触发
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      # ── 1. 拉取代码 ──────────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ── 2. 安装 Node.js ─────────────────────────────────────────
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      # ── 3. 安装 Rust 1.85.1（已知此版本与所有依赖兼容）─────────
+      - name: Install Rust 1.85.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.85.1'
+          targets: x86_64-pc-windows-msvc
+
+      # ── 4. 缓存 Cargo 依赖 ──────────────────────────────────────
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: ${{ runner.os }}-cargo-1.85.1-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-1.85.1-
+
+      # ── 5. 安装前端依赖 ─────────────────────────────────────────
+      - name: Install npm dependencies
+        run: npm ci
+
+      # ── 6. 下载 ffmpeg（静态版）─────────────────────────────────
+      - name: Download ffmpeg
+        shell: pwsh
+        run: |
+          Write-Host "Downloading ffmpeg..."
+          $url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+          Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip -UseBasicParsing
+          Expand-Archive -Path ffmpeg.zip -DestinationPath ffmpeg_extracted -Force
+          $ffmpeg = Get-ChildItem -Recurse -Filter "ffmpeg.exe" ffmpeg_extracted | Select-Object -First 1
+          Copy-Item $ffmpeg.FullName -Destination "src-tauri\resources\ffmpeg.exe"
+          Write-Host "ffmpeg size: $((Get-Item 'src-tauri\resources\ffmpeg.exe').Length) bytes"
+
+      # ── 7. 下载 whisper-cli + 模型 ──────────────────────────────
+      - name: Download whisper-cli
+        shell: pwsh
+        run: |
+          Write-Host "Downloading whisper-cpp release..."
+          $url = "https://github.com/ggerganov/whisper.cpp/releases/download/v1.8.4/whisper-bin-x64.zip"
+          Invoke-WebRequest -Uri $url -OutFile whisper.zip -UseBasicParsing
+          Expand-Archive -Path whisper.zip -DestinationPath whisper_extracted -Force
+          Get-ChildItem -Recurse whisper_extracted | Select-Object FullName, Length
+          # 取最大的 exe（即真正的 whisper-cli）
+          $exe = Get-ChildItem -Recurse -Filter "*.exe" whisper_extracted |
+                 Where-Object { $_.Length -gt 100KB } |
+                 Sort-Object Length -Descending | Select-Object -First 1
+          if ($exe) {
+            Copy-Item $exe.FullName -Destination "src-tauri\resources\whisper-cli.exe"
+            Write-Host "whisper-cli: $($exe.FullName) ($($exe.Length) bytes)"
+          } else {
+            Write-Error "whisper-cli.exe not found in release package"
+          }
+
+      # ── 8. 下载 ggml-small 模型 ─────────────────────────────────
+      - name: Download ggml-small model
+        shell: pwsh
+        run: |
+          $dest = "src-tauri\resources\models\ggml-small.bin"
+          if ((Get-Item $dest -ErrorAction SilentlyContinue).Length -gt 100MB) {
+            Write-Host "Model already exists, skipping download"
+          } else {
+            Write-Host "Downloading ggml-small.bin..."
+            $url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin"
+            Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing
+          }
+          $sha = (Get-FileHash $dest -Algorithm SHA256).Hash.ToLower()
+          Write-Host "Model SHA256: $sha"
+          # 更新 model_sha256.json
+          $json = Get-Content "src-tauri\resources\model_sha256.json" | ConvertFrom-Json
+          $json.'ggml-small.bin' = $sha
+          $json | ConvertTo-Json | Set-Content "src-tauri\resources\model_sha256.json"
+
+      # ── 9. 确保 DLL 文件已放置（从仓库或跳过）──────────────────
+      - name: Verify resources
+        shell: pwsh
+        run: |
+          Write-Host "=== Resource check ==="
+          @(
+            "src-tauri\resources\ffmpeg.exe",
+            "src-tauri\resources\whisper-cli.exe",
+            "src-tauri\resources\models\ggml-small.bin",
+            "src-tauri\resources\model_sha256.json",
+            "src-tauri\resources\t2s_table.txt",
+            "src-tauri\resources\violation_words_default.json"
+          ) | ForEach-Object {
+            $item = Get-Item $_ -ErrorAction SilentlyContinue
+            if ($item) {
+              Write-Host "OK [$([math]::Round($item.Length/1MB,1)) MB]: $_"
+            } else {
+              Write-Error "MISSING: $_"
+            }
+          }
+
+      # ── 10. 构建 Tauri 安装包 ────────────────────────────────────
+      - name: Build Tauri app
+        shell: pwsh
+        env:
+          RUST_BACKTRACE: '1'
+        run: |
+          # 强制使用 1.85.1 工具链（覆盖本地 rust-toolchain.toml 中可能的设置）
+          $env:RUSTUP_TOOLCHAIN = "1.85.1"
+          npm run tauri -- build
+
+      # ── 11. 上传安装包为 Artifact ────────────────────────────────
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: 违规词检测-installer-${{ github.run_number }}
+          path: src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+          retention-days: 30
