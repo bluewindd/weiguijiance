@@ -1,0 +1,39 @@
+mod commands;
+mod core;
+mod db;
+use tauri::Manager;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = env_logger::builder().is_test(false).try_init();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_fs::init())
+        .setup(|app| {
+            let (conn, db_path) = db::init_database()?;
+            let db_state = db::DbState::new(conn);
+            let (queue_state, queue_rx) = core::task_queue::new_task_queue();
+            core::task_queue::start_worker(
+                app.handle().clone(),
+                db_state.clone(),
+                queue_state.clone(),
+                queue_rx,
+            );
+            app.manage(db_state);
+            app.manage(queue_state);
+            log::info!("database initialized at {}", db_path.display());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::detect::submit_tasks,
+            commands::detect::get_tasks,
+            commands::detect::cancel_task,
+            commands::detect::retry_task,
+            commands::detect::get_violations,
+            commands::detect::refresh_word_library,
+            commands::system_check::run_system_check,
+            commands::export::export_excel
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

@@ -1,0 +1,206 @@
+use anyhow::{anyhow, bail, Result};
+use serde::Deserialize;
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    Cuda,
+    Vulkan,
+    Cpu,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct WhisperOutput {
+    pub transcription: Vec<Segment>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct Segment {
+    pub offsets: Offsets,
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct Offsets {
+    pub from: i64,
+    pub to: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ErrorCode {
+    WhisperTimeout,
+    WhisperAsrFailed,
+    WhisperParseError,
+}
+
+pub async fn transcribe(
+    whisper_path: &Path,
+    model_path: &Path,
+    audio_wav: &Path,
+    output_base: &Path,
+    cancel_token: Option<&CancellationToken>,
+) -> Result<Vec<Segment>> {
+    if cancel_token.is_some_and(|t| t.is_cancelled()) {
+        bail!("TASK_CANCELED");
+    }
+
+    let mut child = Command::new(whisper_path)
+        .args([
+            "-m",
+            &model_path.to_string_lossy(),
+            "-f",
+            &audio_wav.to_string_lossy(),
+            "--language",
+            "zh",
+            "-ojf",
+            "-of",
+            &output_base.to_string_lossy(),
+            "--threads",
+            "4",
+            "--beam-size",
+            "5",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let status = if let Some(token) = cancel_token {
+        tokio::select! {
+            _ = token.cancelled() => {
+                let _ = child.kill().await;
+                bail!("TASK_CANCELED");
+            }
+            result = tokio::time::timeout(Duration::from_secs(180), child.wait()) => {
+                result.map_err(|_| anyhow!("{:?}", ErrorCode::WhisperTimeout))??
+            }
+        }
+    } else {
+        tokio::time::timeout(Duration::from_secs(180), child.wait())
+            .await
+            .map_err(|_| anyhow!("{:?}", ErrorCode::WhisperTimeout))??
+    };
+
+    if !status.success() {
+        bail!("WHISPER_ASR_FAILED");
+    }
+
+    let json_path = output_base.with_extension("json");
+    let content = fs::read_to_string(&json_path)?;
+    let result: WhisperOutput =
+        serde_json::from_str(&content).map_err(|e| anyhow!("WHISPER_PARSE_ERROR: {}", e))?;
+
+    Ok(result.transcription)
+}
+
+pub async fn detect_backend(whisper_path: &Path, model_path: &Path) -> Backend {
+    let test_wav = match generate_silent_wav(3) {
+        Ok(v) => v,
+        Err(_) => return Backend::Cpu,
+    };
+    let output_base = std::env::temp_dir().join(format!("whisper_probe_{}", Uuid::new_v4()));
+    for backend in [Backend::Cuda, Backend::Vulkan, Backend::Cpu] {
+        if try_whisper(whisper_path, model_path, &test_wav, &output_base, backend)
+            .await
+            .is_ok()
+        {
+            let _ = cleanup_probe_files(&test_wav, &output_base);
+            return backend;
+        }
+    }
+    let _ = cleanup_probe_files(&test_wav, &output_base);
+    Backend::Cpu
+}
+
+async fn try_whisper(
+    whisper_path: &Path,
+    model_path: &Path,
+    test_wav: &Path,
+    output_base: &Path,
+    backend: Backend,
+) -> Result<()> {
+    let mut args = vec![
+        "-m".to_string(),
+        model_path.to_string_lossy().to_string(),
+        "-f".to_string(),
+        test_wav.to_string_lossy().to_string(),
+        "-of".to_string(),
+        output_base.to_string_lossy().to_string(),
+        "-ojf".to_string(),
+        "--language".to_string(),
+        "zh".to_string(),
+        "--threads".to_string(),
+        "2".to_string(),
+    ];
+    match backend {
+        Backend::Cuda => {
+            args.push("--gpu-layers".into());
+            args.push("99".into());
+        }
+        Backend::Vulkan => args.push("--vulkan".into()),
+        Backend::Cpu => {}
+    }
+
+    let mut child = Command::new(whisper_path)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .map_err(|_| anyhow!("backend probe timeout"))??;
+
+    if status.success() {
+        Ok(())
+    } else {
+        bail!("backend probe failed")
+    }
+}
+
+fn generate_silent_wav(duration_sec: u32) -> Result<PathBuf> {
+    let sample_rate = 16_000u32;
+    let channels = 1u16;
+    let bits_per_sample = 16u16;
+    let bytes_per_sample = (bits_per_sample / 8) as u32;
+    let samples = sample_rate * duration_sec;
+    let data_size = samples * channels as u32 * bytes_per_sample;
+
+    let path = std::env::temp_dir().join(format!("whisper_probe_{}.wav", Uuid::new_v4()));
+    let mut f = fs::File::create(&path)?;
+
+    f.write_all(b"RIFF")?;
+    f.write_all(&(36u32 + data_size).to_le_bytes())?;
+    f.write_all(b"WAVE")?;
+    f.write_all(b"fmt ")?;
+    f.write_all(&16u32.to_le_bytes())?;
+    f.write_all(&1u16.to_le_bytes())?;
+    f.write_all(&channels.to_le_bytes())?;
+    f.write_all(&sample_rate.to_le_bytes())?;
+    let byte_rate = sample_rate * channels as u32 * bytes_per_sample;
+    f.write_all(&byte_rate.to_le_bytes())?;
+    let block_align = channels * (bits_per_sample / 8);
+    f.write_all(&block_align.to_le_bytes())?;
+    f.write_all(&bits_per_sample.to_le_bytes())?;
+    f.write_all(b"data")?;
+    f.write_all(&data_size.to_le_bytes())?;
+    f.write_all(&vec![0u8; data_size as usize])?;
+
+    Ok(path)
+}
+
+fn cleanup_probe_files(test_wav: &Path, output_base: &Path) -> Result<()> {
+    let _ = fs::remove_file(test_wav);
+    let _ = fs::remove_file(output_base.with_extension("json"));
+    let _ = fs::remove_file(output_base.with_extension("txt"));
+    Ok(())
+}

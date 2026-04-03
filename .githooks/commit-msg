@@ -1,0 +1,16 @@
+#!/bin/sh
+
+msg_file="$1"
+msg="$(head -n1 "$msg_file")"
+
+pattern='^(feat|fix|refactor|perf|test|docs|build|ci|chore)(\([a-z0-9._-]+\))?: [a-z].{1,70}$'
+
+echo "$msg" | grep -Eq "$pattern"
+if [ $? -ne 0 ]; then
+  echo "Invalid commit message."
+  echo "Expected: <type>(<scope>): <subject>"
+  echo "Example : feat(core): add whisper backend detection with fallback"
+  exit 1
+fi
+
+exit 0
