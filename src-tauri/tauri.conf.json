@@ -34,6 +34,14 @@
       "resources/cuda_dlls/*",
       "resources/models/*"
     ],
+    "windows": {
+      "nsis": {
+        "displayLanguageSelector": false,
+        "languages": ["SimpChinese"],
+        "installMode": "currentUser",
+        "startMenuFolder": "违规词检测"
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
