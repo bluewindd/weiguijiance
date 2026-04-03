@@ -81,6 +81,7 @@ jobs:
       - name: Download ggml-small model
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path "src-tauri\resources\models"
           $dest = "src-tauri\resources\models\ggml-small.bin"
           if ((Get-Item $dest -ErrorAction SilentlyContinue).Length -gt 100MB) {
             Write-Host "Model already exists, skipping download"
