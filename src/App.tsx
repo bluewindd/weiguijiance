@@ -157,7 +157,6 @@ export default function App() {
   const refreshTasks = async () => {
     try {
       const rows = await invoke<Task[]>("get_tasks", { limit: 200, offset: 0 });
-      setHiddenTaskIds(new Set());
       setTasks((prev) => {
         const map = new Map(prev.map((t) => [t.id, t]));
         for (const r of rows) {
@@ -434,7 +433,13 @@ export default function App() {
       <section className="task-panel">
         <div className="panel-head">
           <h2>任务列表</h2>
-          <button type="button" onClick={refreshTasks}>
+          <button
+            type="button"
+            onClick={() => {
+              setHiddenTaskIds(new Set());
+              void refreshTasks();
+            }}
+          >
             刷新
           </button>
         </div>

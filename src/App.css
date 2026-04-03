@@ -385,3 +385,64 @@ button:disabled {
     flex-wrap: wrap;
   }
 }
+
+.selfcheck-alert {
+  background: color-mix(in srgb, var(--danger) 20%, #0f1117 80%);
+  color: #fecaca;
+  border: 1px solid var(--danger);
+  border-radius: 10px;
+  padding: 10px 14px;
+  font-size: 14px;
+}
+
+.selfcheck-wrap {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-secondary) 90%, black 10%);
+  overflow: hidden;
+}
+
+.selfcheck-toggle {
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 10px 14px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.selfcheck-toggle:hover {
+  color: var(--text-primary);
+  border: none;
+}
+
+.selfcheck-panel {
+  padding: 10px 14px;
+  display: grid;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.selfcheck-item {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  font-size: 13px;
+}
+
+.selfcheck-icon {
+  font-size: 14px;
+  min-width: 16px;
+  font-weight: bold;
+}
+
+.icon-ok { color: var(--success); }
+.icon-warn { color: var(--warning); }
+.icon-fail { color: var(--danger); }
+
+.selfcheck-name {
+  min-width: 90px;
+  font-weight: 600;
+}
