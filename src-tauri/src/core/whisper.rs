@@ -1,4 +1,5 @@
 use anyhow::{anyhow, bail, Result};
+use encoding_rs::GBK;
 use serde::Deserialize;
 use std::{
     fs,
@@ -163,7 +164,7 @@ pub async fn transcribe(
             if candidates.is_empty() { "none".to_string() } else { candidates.join(",") }
         );
     }
-    let content = fs::read_to_string(&chosen_json)
+    let content = read_json_text_with_fallback(&chosen_json)
         .map_err(|e| anyhow!("WHISPER_OUTPUT_READ_FAILED: {} ; path={}", e, chosen_json.display()))?;
     let result: WhisperOutput =
         serde_json::from_str(&content).map_err(|e| anyhow!("WHISPER_PARSE_ERROR: {}", e))?;
@@ -299,6 +300,43 @@ fn parse_output_json_path(stdout_text: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn read_json_text_with_fallback(path: &Path) -> Result<String> {
+    let bytes = fs::read(path)?;
+
+    if let Ok(s) = String::from_utf8(bytes.clone()) {
+        return Ok(s);
+    }
+
+    // UTF-16 with BOM (some Windows builds/tools may emit this).
+    if bytes.len() >= 2 {
+        if bytes[0] == 0xFF && bytes[1] == 0xFE {
+            let mut u16s = Vec::with_capacity((bytes.len() - 2) / 2);
+            for chunk in bytes[2..].chunks_exact(2) {
+                u16s.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            if let Ok(s) = String::from_utf16(&u16s) {
+                return Ok(s);
+            }
+        } else if bytes[0] == 0xFE && bytes[1] == 0xFF {
+            let mut u16s = Vec::with_capacity((bytes.len() - 2) / 2);
+            for chunk in bytes[2..].chunks_exact(2) {
+                u16s.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+            }
+            if let Ok(s) = String::from_utf16(&u16s) {
+                return Ok(s);
+            }
+        }
+    }
+
+    // GBK fallback for legacy Windows codepage output.
+    let (gbk_text, _, gbk_had_errors) = GBK.decode(&bytes);
+    if !gbk_had_errors {
+        return Ok(gbk_text.into_owned());
+    }
+
+    bail!("stream did not contain valid UTF-8/UTF-16/GBK")
 }
 
 #[cfg(windows)]
