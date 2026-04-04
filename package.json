@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "check:resources": "powershell -ExecutionPolicy Bypass -File scripts/verify-resources.ps1",
+    "smoke:backend": "powershell -ExecutionPolicy Bypass -File scripts/smoke-backend.ps1"
   },
   "dependencies": {
     "react": "^19.1.0",

@@ -90,19 +90,23 @@ jobs:
           Invoke-WebRequest -Uri $url -OutFile whisper.zip -UseBasicParsing
           Expand-Archive -Path whisper.zip -DestinationPath whisper_extracted -Force
           Get-ChildItem -Recurse whisper_extracted | Select-Object FullName, Length
-          # 取最大的 exe（即真正的 whisper-cli）
-          $exe = Get-ChildItem -Recurse -Filter "*.exe" whisper_extracted |
-                 Where-Object { $_.Length -gt 100KB } |
-                 Sort-Object Length -Descending | Select-Object -First 1
+          # 严格选择真正的 ASR CLI，避免误选 whisper-talk-llama.exe 等其它工具
+          $exe = Get-ChildItem -Recurse -Filter "whisper-cli.exe" whisper_extracted | Select-Object -First 1
           if ($exe) {
             Copy-Item $exe.FullName -Destination "src-tauri\resources\whisper-cli.exe"
             Write-Host "whisper-cli: $($exe.FullName) ($($exe.Length) bytes)"
-            
+
             # Copy required Whisper DLLs (ggml.dll, whisper.dll, etc)
             $dlls = Get-ChildItem -Recurse -Filter "*.dll" whisper_extracted
             foreach ($dll in $dlls) {
                 Copy-Item $dll.FullName -Destination "src-tauri\resources\$($dll.Name)"
                 Write-Host "Copied dll: $($dll.Name)"
+            }
+
+            # 验证二进制参数是否为 ASR CLI（若不是，立刻失败，禁止产出坏包）
+            $help = & "src-tauri\resources\whisper-cli.exe" --help 2>&1 | Out-String
+            if ($help -notmatch "--model FNAME" -or $help -notmatch "--output-file FNAME") {
+              Write-Error "Invalid whisper-cli binary selected. Help output does not match ASR CLI."
             }
           } else {
             Write-Error "whisper-cli.exe not found in release package"

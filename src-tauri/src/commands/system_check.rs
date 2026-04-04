@@ -51,11 +51,26 @@ fn check_whisper_runtime() -> CheckItem {
         cmd.creation_flags(0x08000000);
     }
     match cmd.output() {
-        Ok(o) if o.status.success() => CheckItem {
-            name: "WhisperRuntime".into(),
-            status: "ok".into(),
-            message: "whisper-cli launch ok".into(),
-        },
+        Ok(o) if o.status.success() => {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            if text.contains("--model FNAME") && text.contains("--output-file FNAME") {
+                CheckItem {
+                    name: "WhisperRuntime".into(),
+                    status: "ok".into(),
+                    message: "whisper-cli launch ok".into(),
+                }
+            } else {
+                CheckItem {
+                    name: "WhisperRuntime".into(),
+                    status: "fail".into(),
+                    message: "whisper-cli is not ASR CLI binary (wrong exe selected)".into(),
+                }
+            }
+        }
         Ok(o) => CheckItem {
             name: "WhisperRuntime".into(),
             status: "fail".into(),
