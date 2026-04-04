@@ -72,11 +72,12 @@ pub async fn transcribe(
         "--beam-size",
         "5",
     ])
-    .stdout(Stdio::null())
+    .stdout(Stdio::piped())
     .stderr(Stdio::piped());
     hide_console_window(&mut cmd);
     let mut child = cmd.spawn()?;
 
+    let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     let status = if let Some(token) = cancel_token {
         tokio::select! {
@@ -94,33 +95,76 @@ pub async fn transcribe(
             .map_err(|_| anyhow!("{:?}", ErrorCode::WhisperTimeout))??
     };
 
+    let mut stdout_raw = Vec::new();
+    if let Some(mut pipe) = stdout_pipe.take() {
+        let _ = pipe.read_to_end(&mut stdout_raw).await;
+    }
+    let mut stderr_raw = Vec::new();
+    if let Some(mut pipe) = stderr_pipe.take() {
+        let _ = pipe.read_to_end(&mut stderr_raw).await;
+    }
+    let stdout_text = String::from_utf8_lossy(&stdout_raw).to_string();
+    let stderr_text = String::from_utf8_lossy(&stderr_raw).to_string();
+
     if !status.success() {
-        let mut stderr_raw = Vec::new();
-        if let Some(mut pipe) = stderr_pipe.take() {
-            let _ = pipe.read_to_end(&mut stderr_raw).await;
-        }
-        let stderr = String::from_utf8_lossy(&stderr_raw);
-        let tail = stderr
-            .lines()
-            .rev()
-            .take(3)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join(" | ");
-        bail!("WHISPER_ASR_FAILED: {}", tail);
+        bail!(
+            "WHISPER_ASR_FAILED: {}",
+            tail_lines(&stderr_text, 4)
+        );
     }
 
     let json_path = output_base.with_extension("json");
-    if !json_path.exists() {
+    let mut chosen_json = json_path.clone();
+    if !chosen_json.exists() {
+        // Some whisper builds may emit a different output path; try to parse it from stdout.
+        if let Some(p) = parse_output_json_path(&stdout_text) {
+            let parsed = PathBuf::from(p);
+            if parsed.exists() {
+                chosen_json = parsed;
+            }
+        }
+    }
+    if !chosen_json.exists() {
+        // Retry briefly in case filesystem write is delayed by IO/AV scan.
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if json_path.exists() {
+                chosen_json = json_path.clone();
+                break;
+            }
+        }
+    }
+    if !chosen_json.exists() {
+        let parent = output_base
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let prefix = output_base
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let mut candidates = Vec::new();
+        if let Ok(entries) = fs::read_dir(&parent) {
+            for e in entries.flatten() {
+                let p = e.path();
+                let is_json = p.extension().and_then(|s| s.to_str()) == Some("json");
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+                if is_json && (name.contains(&prefix) || name.contains("whisper")) {
+                    candidates.push(p.display().to_string());
+                }
+            }
+        }
         bail!(
-            "WHISPER_OUTPUT_MISSING: expected json not found at {}",
-            json_path.display()
+            "WHISPER_OUTPUT_MISSING: expected json not found at {} ; stdout_tail={} ; stderr_tail={} ; json_candidates={}",
+            json_path.display(),
+            tail_lines(&stdout_text, 4),
+            tail_lines(&stderr_text, 4),
+            if candidates.is_empty() { "none".to_string() } else { candidates.join(",") }
         );
     }
-    let content = fs::read_to_string(&json_path)
-        .map_err(|e| anyhow!("WHISPER_OUTPUT_READ_FAILED: {} ; path={}", e, json_path.display()))?;
+    let content = fs::read_to_string(&chosen_json)
+        .map_err(|e| anyhow!("WHISPER_OUTPUT_READ_FAILED: {} ; path={}", e, chosen_json.display()))?;
     let result: WhisperOutput =
         serde_json::from_str(&content).map_err(|e| anyhow!("WHISPER_PARSE_ERROR: {}", e))?;
 
@@ -228,6 +272,33 @@ fn cleanup_probe_files(test_wav: &Path, output_base: &Path) -> Result<()> {
     let _ = fs::remove_file(output_base.with_extension("json"));
     let _ = fs::remove_file(output_base.with_extension("txt"));
     Ok(())
+}
+
+fn tail_lines(text: &str, n: usize) -> String {
+    text.lines()
+        .rev()
+        .take(n)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+fn parse_output_json_path(stdout_text: &str) -> Option<String> {
+    let marker = "output_json: saving output to '";
+    for line in stdout_text.lines() {
+        if let Some(start) = line.find(marker) {
+            let rest = &line[start + marker.len()..];
+            if let Some(end) = rest.find('\'') {
+                let p = rest[..end].trim();
+                if p.ends_with(".json") {
+                    return Some(p.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
