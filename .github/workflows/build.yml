@@ -73,6 +73,17 @@ jobs:
           if ($exe) {
             Copy-Item $exe.FullName -Destination "src-tauri\resources\whisper-cli.exe"
             Write-Host "whisper-cli: $($exe.FullName) ($($exe.Length) bytes)"
+            
+            # Copy required Whisper DLLs (ggml.dll, whisper.dll, etc)
+            $dlls = Get-ChildItem -Recurse -Filter "*.dll" whisper_extracted
+            foreach ($dll in $dlls) {
+                Copy-Item $dll.FullName -Destination "src-tauri\resources\$($dll.Name)"
+                Write-Host "Copied dll: $($dll.Name)"
+            }
+
+            # Create cuda_dlls folder and add a placeholder so Tauri's bundle glob doesn't crash
+            New-Item -ItemType Directory -Force -Path "src-tauri\resources\cuda_dlls"
+            New-Item -ItemType File -Force -Path "src-tauri\resources\cuda_dlls\placeholder.txt"
           } else {
             Write-Error "whisper-cli.exe not found in release package"
           }
