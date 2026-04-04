@@ -32,8 +32,10 @@ pub fn run() {
             commands::detect::cancel_task,
             commands::detect::retry_task,
             commands::detect::get_violations,
+            commands::detect::get_transcripts,
             commands::detect::refresh_word_library,
             commands::system_check::run_system_check,
+            commands::export::pick_export_dir,
             commands::export::export_excel
         ])
         .run(tauri::generate_context!())

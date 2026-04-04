@@ -1,5 +1,6 @@
 use crate::core::ffmpeg;
 use crate::core::model_manager::ensure_model;
+use crate::core::model_manager::normalized_model_name;
 use crate::core::t2s::to_simplified;
 use crate::core::whisper;
 use crate::core::word_library;
@@ -171,7 +172,8 @@ async fn process_task(
 
     let ffmpeg_path = resolve_resource_path("ffmpeg.exe");
     let whisper_path = resolve_resource_path("whisper-cli.exe");
-    let model_path = match ensure_model(&task_detail.model).await {
+    let (model_name, detect_violations) = parse_task_mode(&task_detail.model);
+    let model_path = match ensure_model(model_name).await {
         Ok(path) => path,
         Err(e) => {
             mark_failed(&app, &db, &task.task_id, "MODEL_NOT_FOUND", &e.to_string()).await;
@@ -200,7 +202,8 @@ async fn process_task(
             &db,
             &task_detail.id,
             &task_detail.file_path,
-            &task_detail.model,
+            model_name,
+            detect_violations,
             &ffmpeg_path,
             &whisper_path,
             &model_path,
@@ -269,6 +272,7 @@ async fn run_single_attempt(
     task_id: &str,
     file_path: &str,
     model: &str,
+    detect_violations: bool,
     ffmpeg_path: &Path,
     whisper_path: &Path,
     model_path: &Path,
@@ -301,9 +305,24 @@ async fn run_single_attempt(
         .await?
     };
 
-    set_running_phase(app, db, task_id, "match", 75, "word match start");
-    let word_lib = word_library::load_word_library().await?;
-    let hits = word_matcher::match_violations(&segments, &word_lib.words);
+    let (hits, word_lib_version, word_lib_snapshot) = if detect_violations {
+        set_running_phase(app, db, task_id, "match", 75, "word match start");
+        let word_lib = word_library::load_word_library().await?;
+        let hits = word_matcher::match_violations(&segments, &word_lib.words);
+        (
+            hits,
+            word_lib.version.clone(),
+            Some((
+                word_lib.version,
+                word_lib.source,
+                word_lib.words.len() as i64,
+                word_lib.sha256,
+            )),
+        )
+    } else {
+        set_running_phase(app, db, task_id, "transcribe_only", 75, "transcribe only mode");
+        (Vec::new(), "transcribe-only".to_string(), None)
+    };
 
     let transcript_rows = segments
         .iter()
@@ -335,15 +354,23 @@ async fn run_single_attempt(
         clear_task_outputs(&conn, task_id)?;
         insert_transcripts(&mut conn, task_id, &transcript_rows)?;
         insert_violations(&mut conn, task_id, &violation_rows)?;
-        upsert_word_library_snapshot(
+        if let Some((version, source, word_count, sha256)) = &word_lib_snapshot {
+            upsert_word_library_snapshot(
+                &conn,
+                version,
+                source,
+                *word_count,
+                sha256,
+            )?;
+        }
+        mark_task_success(&conn, task_id, hits.len() as i64, backend, &word_lib_version)?;
+        insert_task_log(
             &conn,
-            &word_lib.version,
-            &word_lib.source,
-            word_lib.words.len() as i64,
-            &word_lib.sha256,
+            task_id,
+            "done",
+            "info",
+            &format!("model={} mode={} succeeded", model, if detect_violations { "detect" } else { "transcribe" }),
         )?;
-        mark_task_success(&conn, task_id, hits.len() as i64, backend, &word_lib.version)?;
-        insert_task_log(&conn, task_id, "done", "info", &format!("model={} succeeded", model))?;
     }
 
     let _ = app.emit(
@@ -368,6 +395,11 @@ async fn run_single_attempt(
     let _ = std::fs::remove_file(&wav_path);
     let _ = std::fs::remove_file(output_base.with_extension("json"));
     Ok(())
+}
+
+fn parse_task_mode(raw: &str) -> (&str, bool) {
+    let detect = !raw.ends_with(":transcribe");
+    (normalized_model_name(raw), detect)
 }
 
 fn set_running_phase(app: &AppHandle, db: &DbState, task_id: &str, phase: &str, progress: u8, log: &str) {

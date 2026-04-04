@@ -7,11 +7,13 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 pub async fn ensure_model(model: &str) -> Result<PathBuf> {
-    let file_name = model_file_name(model);
+    let model_name = normalized_model_name(model);
+    let file_name = model_file_name(model_name);
     let local_path = local_model_path(file_name)?;
     let expected_sha = load_expected_sha(file_name)?;
 
-    if local_path.exists() && sha256_matches(&local_path, &expected_sha)? {
+    let skip_sha = is_placeholder_sha(&expected_sha);
+    if local_path.exists() && (skip_sha || sha256_matches(&local_path, &expected_sha)?) {
         return Ok(local_path);
     }
 
@@ -22,7 +24,7 @@ pub async fn ensure_model(model: &str) -> Result<PathBuf> {
     if shared_path.exists() {
         ensure_parent(&local_path)?;
         if fs::copy(&shared_path, &local_path).is_ok() {
-            if sha256_matches(&local_path, &expected_sha)? {
+            if skip_sha || sha256_matches(&local_path, &expected_sha)? {
                 return Ok(local_path);
             }
             let _ = fs::remove_file(&local_path);
@@ -30,15 +32,18 @@ pub async fn ensure_model(model: &str) -> Result<PathBuf> {
     }
 
     let bundled_path = resolve_resource_path(&format!("models/{}", file_name));
-    if bundled_path.exists() && sha256_matches(&bundled_path, &expected_sha)? {
+    if bundled_path.exists() && (skip_sha || sha256_matches(&bundled_path, &expected_sha)?) {
         ensure_parent(&local_path)?;
         fs::copy(&bundled_path, &local_path)?;
         return Ok(local_path);
     }
 
+    let url = model_download_url(file_name);
     bail!(
-        "MODEL_NOT_FOUND: {} not available from local/shared/bundled sources",
-        file_name
+        "MODEL_NOT_FOUND: {} not available from local/shared/bundled sources. Download URL: {} ; place file to {}",
+        file_name,
+        url,
+        local_path.display()
     )
 }
 
@@ -48,6 +53,27 @@ pub fn model_file_name(model: &str) -> &'static str {
     } else {
         "ggml-small.bin"
     }
+}
+
+pub fn normalized_model_name(model: &str) -> &str {
+    model
+        .split_once(':')
+        .map(|(left, _)| left)
+        .unwrap_or(model)
+}
+
+fn model_download_url(file_name: &str) -> &'static str {
+    match file_name {
+        "ggml-large-v3-turbo.bin" => {
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin"
+        }
+        _ => "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
+    }
+}
+
+fn is_placeholder_sha(v: &str) -> bool {
+    let t = v.trim().to_lowercase();
+    t.is_empty() || t.contains("占位") || t == "placeholder" || t.len() != 64 || !t.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 fn local_model_path(file_name: &str) -> Result<PathBuf> {

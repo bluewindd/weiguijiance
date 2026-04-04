@@ -7,6 +7,8 @@ use std::fs;
 use std::process::Command;
 use tauri::State;
 use uuid::Uuid;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CheckItem {
@@ -22,6 +24,7 @@ pub async fn run_system_check(db_state: State<'_, DbState>) -> Result<Vec<CheckI
     items.push(check_webview2());
     items.push(check_binary("ffmpeg.exe", "ffmpeg.exe"));
     items.push(check_binary("whisper-cli.exe", "whisper-cli.exe"));
+    items.push(check_whisper_runtime());
     items.push(check_backend().await);
     items.push(check_default_model_file());
     items.push(check_word_library().await);
@@ -29,6 +32,47 @@ pub async fn run_system_check(db_state: State<'_, DbState>) -> Result<Vec<CheckI
     items.push(check_output_dir_writable());
 
     Ok(items)
+}
+
+fn check_whisper_runtime() -> CheckItem {
+    let whisper_path = resolve_resource_path("whisper-cli.exe");
+    if !whisper_path.exists() {
+        return CheckItem {
+            name: "WhisperRuntime".into(),
+            status: "fail".into(),
+            message: "whisper-cli.exe missing".into(),
+        };
+    }
+    let mut cmd = Command::new(&whisper_path);
+    cmd.arg("--help");
+    #[cfg(windows)]
+    {
+        // CREATE_NO_WINDOW
+        cmd.creation_flags(0x08000000);
+    }
+    match cmd.output() {
+        Ok(o) if o.status.success() => CheckItem {
+            name: "WhisperRuntime".into(),
+            status: "ok".into(),
+            message: "whisper-cli launch ok".into(),
+        },
+        Ok(o) => CheckItem {
+            name: "WhisperRuntime".into(),
+            status: "fail".into(),
+            message: format!(
+                "whisper-cli launch failed (code={:?}). Please install Microsoft Visual C++ Redistributable 2015-2022 (x64).",
+                o.status.code()
+            ),
+        },
+        Err(e) => CheckItem {
+            name: "WhisperRuntime".into(),
+            status: "fail".into(),
+            message: format!(
+                "whisper-cli launch error: {}. Please install Microsoft Visual C++ Redistributable 2015-2022 (x64).",
+                e
+            ),
+        },
+    }
 }
 
 fn check_webview2() -> CheckItem {

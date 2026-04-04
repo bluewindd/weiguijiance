@@ -3,6 +3,14 @@ use chrono::{DateTime, Local};
 use rust_xlsxwriter::{Workbook, XlsxError};
 use tauri::State;
 
+#[tauri::command]
+pub async fn pick_export_dir() -> Result<Option<String>, String> {
+    let dir = rfd::FileDialog::new()
+        .set_title("选择导出目录")
+        .pick_folder();
+    Ok(dir.map(|p| p.to_string_lossy().to_string()))
+}
+
 #[derive(Debug)]
 struct ExportTask {
     file_name: String,

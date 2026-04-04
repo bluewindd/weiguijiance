@@ -23,11 +23,21 @@ type Violation = {
   endMs?: number;
 };
 
+type Transcript = {
+  id: number;
+  taskId: string;
+  segIndex: number;
+  startMs: number;
+  endMs: number;
+  text: string;
+};
+
 type TaskStatusEvent = {
   taskId: string;
   status: TaskStatus;
   phase?: string;
   errorCode?: string;
+  errorMsg?: string;
 };
 
 type TaskProgressEvent = {
@@ -85,6 +95,7 @@ export default function App() {
   const [files, setFiles] = useState<LocalFile[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [model, setModel] = useState<"small" | "large-v3-turbo">("small");
+  const [taskMode, setTaskMode] = useState<"detect" | "transcribe">("detect");
   const [dragOver, setDragOver] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
@@ -99,6 +110,9 @@ export default function App() {
   const [expandedViolations, setExpandedViolations] = useState<Record<string, boolean>>({});
   const [violationMap, setViolationMap] = useState<Record<string, Violation[]>>({});
   const [loadingViolationTaskIds, setLoadingViolationTaskIds] = useState<Set<string>>(new Set());
+  const [expandedTranscripts, setExpandedTranscripts] = useState<Record<string, boolean>>({});
+  const [transcriptMap, setTranscriptMap] = useState<Record<string, Transcript[]>>({});
+  const [loadingTranscriptTaskIds, setLoadingTranscriptTaskIds] = useState<Set<string>>(new Set());
 
   const errorTimerRef = useRef<number | null>(null);
   const infoTimerRef = useRef<number | null>(null);
@@ -227,6 +241,7 @@ export default function App() {
               status: p.status,
               phase: p.phase,
               errorCode: p.errorCode,
+              errorMsg: p.errorMsg,
               progress: p.status === "running" ? old?.progress ?? 0 : undefined,
             }),
           );
@@ -306,7 +321,7 @@ export default function App() {
     }
     setSubmitting(true);
     try {
-      await invoke<string[]>("submit_tasks", { filePaths: paths, model });
+      await invoke<string[]>("submit_tasks", { filePaths: paths, model, mode: taskMode });
       setFiles([]);
       showInfo("任务提交成功");
       await refreshTasks();
@@ -345,7 +360,9 @@ export default function App() {
 
   const handleExport = async () => {
     try {
-      const output = await invoke<string>("export_excel", { taskIds: [], outputDir: "" });
+      const outputDir = await invoke<string | null>("pick_export_dir");
+      if (!outputDir) return;
+      const output = await invoke<string>("export_excel", { taskIds: [], outputDir });
       showInfo(`导出完成: ${output}`);
     } catch (e) {
       showError(String(e));
@@ -365,6 +382,25 @@ export default function App() {
       showError(String(e));
     } finally {
       setLoadingViolationTaskIds((prev) => {
+        const next = new Set(prev);
+        next.delete(task.id);
+        return next;
+      });
+    }
+  };
+
+  const toggleTranscripts = async (task: Task) => {
+    const open = !expandedTranscripts[task.id];
+    setExpandedTranscripts((prev) => ({ ...prev, [task.id]: open }));
+    if (!open || transcriptMap[task.id]) return;
+    try {
+      setLoadingTranscriptTaskIds((prev) => new Set(prev).add(task.id));
+      const list = await invoke<Transcript[]>("get_transcripts", { taskId: task.id });
+      setTranscriptMap((prev) => ({ ...prev, [task.id]: list }));
+    } catch (e) {
+      showError(String(e));
+    } finally {
+      setLoadingTranscriptTaskIds((prev) => {
         const next = new Set(prev);
         next.delete(task.id);
         return next;
@@ -438,10 +474,19 @@ export default function App() {
             <option value="small">small</option>
             <option value="large-v3-turbo">large-v3-turbo</option>
           </select>
+          <select value={taskMode} onChange={(e) => setTaskMode(e.target.value as "detect" | "transcribe")}>
+            <option value="detect">违规检测</option>
+            <option value="transcribe">仅转写</option>
+          </select>
           <button type="button" onClick={handleStartDetect} disabled={submitting || files.length === 0}>
-            {submitting ? "提交中..." : "开始检测"}
+            {submitting ? "提交中..." : taskMode === "transcribe" ? "开始转写" : "开始检测"}
           </button>
         </div>
+        {model === "large-v3-turbo" && (
+          <p className="muted">
+            该模型体积较大，若报 MODEL_NOT_FOUND，请按错误信息中的下载链接下载并放到指定目录。
+          </p>
+        )}
         <ul className="selected-files">
           {files.map((f) => (
             <li key={f.id}>
@@ -500,6 +545,12 @@ export default function App() {
                 )}
 
                 {task.status === "succeeded" && (
+                  <button type="button" onClick={() => void toggleTranscripts(task)}>
+                    {expandedTranscripts[task.id] ? "收起转写" : "查看转写"}
+                  </button>
+                )}
+
+                {task.status === "succeeded" && (
                   <button
                     type="button"
                     disabled={task.violationCnt <= 0}
@@ -519,6 +570,9 @@ export default function App() {
                   <span className="error-code">{task.errorCode}</span>
                 )}
               </div>
+              {task.status === "failed" && task.errorMsg && (
+                <div className="task-error-msg muted">{task.errorMsg}</div>
+              )}
 
               {expandedViolations[task.id] && (
                 <div className="violation-panel">
@@ -543,6 +597,35 @@ export default function App() {
                             <td>
                               {v.startMs ?? "-"} - {v.endMs ?? "-"}
                             </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              )}
+
+              {expandedTranscripts[task.id] && (
+                <div className="violation-panel">
+                  {loadingTranscriptTaskIds.has(task.id) ? (
+                    <div className="muted">加载中...</div>
+                  ) : (
+                    <table className="violation-table">
+                      <thead>
+                        <tr>
+                          <th>序号</th>
+                          <th>开始(ms)</th>
+                          <th>结束(ms)</th>
+                          <th>文本</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(transcriptMap[task.id] ?? []).map((t) => (
+                          <tr key={t.id}>
+                            <td>{t.segIndex}</td>
+                            <td>{t.startMs}</td>
+                            <td>{t.endMs}</td>
+                            <td>{t.text}</td>
                           </tr>
                         ))}
                       </tbody>

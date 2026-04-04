@@ -13,6 +13,7 @@ pub struct TaskRow {
     pub status: String,
     pub phase: Option<String>,
     pub error_code: Option<String>,
+    pub error_msg: Option<String>,
     pub violation_cnt: i64,
     pub retry_count: i64,
     pub created_at: String,
@@ -36,6 +37,17 @@ pub struct ViolationRow {
     pub context: String,
     pub start_ms: Option<i64>,
     pub end_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptRow {
+    pub id: i64,
+    pub task_id: String,
+    pub seg_index: i64,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -79,7 +91,7 @@ pub fn insert_tasks(conn: &Connection, file_paths: &[String], model: &str) -> Re
 
 pub fn list_tasks(conn: &Connection, limit: u32, offset: u32) -> Result<Vec<TaskRow>> {
     let mut stmt = conn.prepare(
-        "SELECT id, file_name, file_path, status, phase, error_code, violation_cnt, retry_count, created_at
+        "SELECT id, file_name, file_path, status, phase, error_code, error_msg, violation_cnt, retry_count, created_at
          FROM tasks
          ORDER BY created_at DESC
          LIMIT ?1 OFFSET ?2",
@@ -93,9 +105,10 @@ pub fn list_tasks(conn: &Connection, limit: u32, offset: u32) -> Result<Vec<Task
                 status: r.get(3)?,
                 phase: r.get(4)?,
                 error_code: r.get(5)?,
-                violation_cnt: r.get(6)?,
-                retry_count: r.get(7)?,
-                created_at: r.get(8)?,
+                error_msg: r.get(6)?,
+                violation_cnt: r.get(7)?,
+                retry_count: r.get(8)?,
+                created_at: r.get(9)?,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -244,6 +257,26 @@ pub fn list_violations(conn: &Connection, task_id: &str) -> Result<Vec<Violation
                 context: r.get(4)?,
                 start_ms: r.get(5)?,
                 end_ms: r.get(6)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn list_transcripts(conn: &Connection, task_id: &str) -> Result<Vec<TranscriptRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, task_id, seg_index, start_ms, end_ms, text
+         FROM transcripts WHERE task_id = ?1 ORDER BY seg_index ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![task_id], |r| {
+            Ok(TranscriptRow {
+                id: r.get(0)?,
+                task_id: r.get(1)?,
+                seg_index: r.get(2)?,
+                start_ms: r.get(3)?,
+                end_ms: r.get(4)?,
+                text: r.get(5)?,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;

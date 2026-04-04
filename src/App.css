@@ -306,6 +306,12 @@ button:disabled {
   color: #fca5a5;
 }
 
+.task-error-msg {
+  font-size: 12px;
+  line-height: 1.4;
+  word-break: break-all;
+}
+
 .violation-panel {
   border: 1px solid var(--border);
   border-radius: 8px;

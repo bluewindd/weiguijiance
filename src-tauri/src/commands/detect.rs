@@ -1,6 +1,6 @@
 use crate::db::queries::{
-    get_task_detail, insert_tasks, list_tasks, list_violations, reset_task_for_retry,
-    TaskRow, ViolationRow,
+    get_task_detail, insert_tasks, list_tasks, list_transcripts, list_violations, reset_task_for_retry,
+    TaskRow, TranscriptRow, ViolationRow,
 };
 use crate::db::DbState;
 use crate::core::task_queue::{QueueTask, TaskQueueState};
@@ -19,6 +19,7 @@ pub async fn submit_tasks(
     queue_state: State<'_, TaskQueueState>,
     file_paths: Vec<String>,
     model: String,
+    mode: Option<String>,
 ) -> Result<Vec<String>, String> {
     if file_paths.is_empty() {
         return Ok(Vec::new());
@@ -28,12 +29,19 @@ pub async fn submit_tasks(
             return Err(format!("FILE_UNSUPPORTED: {}", p));
         }
     }
+    let mode = mode.unwrap_or_else(|| "detect".to_string());
+    let model_for_task = if mode == "transcribe" {
+        format!("{}:transcribe", model)
+    } else {
+        model.clone()
+    };
+
     let task_ids = {
         let conn = db_state
             .conn
             .lock()
             .map_err(|e| format!("DB_WRITE_FAILED: {}", e))?;
-        insert_tasks(&conn, &file_paths, &model).map_err(|e| e.to_string())?
+        insert_tasks(&conn, &file_paths, &model_for_task).map_err(|e| e.to_string())?
     };
 
     for (task_id, file_path) in task_ids.iter().zip(file_paths.iter()) {
@@ -135,6 +143,18 @@ pub async fn get_violations(
         .lock()
         .map_err(|e| format!("DB_WRITE_FAILED: {}", e))?;
     list_violations(&conn, &task_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_transcripts(
+    db_state: State<'_, DbState>,
+    task_id: String,
+) -> Result<Vec<TranscriptRow>, String> {
+    let conn = db_state
+        .conn
+        .lock()
+        .map_err(|e| format!("DB_WRITE_FAILED: {}", e))?;
+    list_transcripts(&conn, &task_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

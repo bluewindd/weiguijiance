@@ -11,6 +11,7 @@ export interface Task {
   progress?: number;
   phase?: string;
   errorCode?: string;
+  errorMsg?: string;
 }
 
 export interface CheckItem {

@@ -10,6 +10,8 @@ use std::{
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -54,25 +56,26 @@ pub async fn transcribe(
         bail!("TASK_CANCELED");
     }
 
-    let mut child = Command::new(whisper_path)
-        .args([
-            "-m",
-            &model_path.to_string_lossy(),
-            "-f",
-            &audio_wav.to_string_lossy(),
-            "--language",
-            "zh",
-            "-ojf",
-            "-of",
-            &output_base.to_string_lossy(),
-            "--threads",
-            "4",
-            "--beam-size",
-            "5",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut cmd = Command::new(whisper_path);
+    cmd.args([
+        "-m",
+        &model_path.to_string_lossy(),
+        "-f",
+        &audio_wav.to_string_lossy(),
+        "--language",
+        "zh",
+        "-ojf",
+        "-of",
+        &output_base.to_string_lossy(),
+        "--threads",
+        "4",
+        "--beam-size",
+        "5",
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    hide_console_window(&mut cmd);
+    let mut child = cmd.spawn()?;
 
     let status = if let Some(token) = cancel_token {
         tokio::select! {
@@ -80,18 +83,28 @@ pub async fn transcribe(
                 let _ = child.kill().await;
                 bail!("TASK_CANCELED");
             }
-            result = tokio::time::timeout(Duration::from_secs(180), child.wait()) => {
+            result = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output()) => {
                 result.map_err(|_| anyhow!("{:?}", ErrorCode::WhisperTimeout))??
             }
         }
     } else {
-        tokio::time::timeout(Duration::from_secs(180), child.wait())
+        tokio::time::timeout(Duration::from_secs(180), child.wait_with_output())
             .await
             .map_err(|_| anyhow!("{:?}", ErrorCode::WhisperTimeout))??
     };
 
-    if !status.success() {
-        bail!("WHISPER_ASR_FAILED");
+    if !status.status.success() {
+        let stderr = String::from_utf8_lossy(&status.stderr);
+        let tail = stderr
+            .lines()
+            .rev()
+            .take(3)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        bail!("WHISPER_ASR_FAILED: {}", tail);
     }
 
     let json_path = output_base.with_extension("json");
@@ -150,11 +163,10 @@ async fn try_whisper(
         Backend::Cpu => {}
     }
 
-    let mut child = Command::new(whisper_path)
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+    let mut cmd = Command::new(whisper_path);
+    cmd.args(args).stdout(Stdio::null()).stderr(Stdio::null());
+    hide_console_window(&mut cmd);
+    let mut child = cmd.spawn()?;
 
     let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
         .await
@@ -204,3 +216,12 @@ fn cleanup_probe_files(test_wav: &Path, output_base: &Path) -> Result<()> {
     let _ = fs::remove_file(output_base.with_extension("txt"));
     Ok(())
 }
+
+#[cfg(windows)]
+fn hide_console_window(cmd: &mut Command) {
+    // CREATE_NO_WINDOW
+    cmd.creation_flags(0x08000000);
+}
+
+#[cfg(not(windows))]
+fn hide_console_window(_cmd: &mut Command) {}
