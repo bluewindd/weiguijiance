@@ -73,6 +73,12 @@ pub async fn extract_audio(
             .join(" | ");
         bail!("FFMPEG_EXTRACT_FAILED: {}", tail);
     }
+    if !output_wav.exists() {
+        bail!(
+            "FFMPEG_OUTPUT_MISSING: expected wav not found at {}",
+            output_wav.display()
+        );
+    }
     Ok(())
 }
 

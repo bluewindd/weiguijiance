@@ -112,7 +112,14 @@ pub async fn transcribe(
     }
 
     let json_path = output_base.with_extension("json");
-    let content = fs::read_to_string(&json_path)?;
+    if !json_path.exists() {
+        bail!(
+            "WHISPER_OUTPUT_MISSING: expected json not found at {}",
+            json_path.display()
+        );
+    }
+    let content = fs::read_to_string(&json_path)
+        .map_err(|e| anyhow!("WHISPER_OUTPUT_READ_FAILED: {} ; path={}", e, json_path.display()))?;
     let result: WhisperOutput =
         serde_json::from_str(&content).map_err(|e| anyhow!("WHISPER_PARSE_ERROR: {}", e))?;
 

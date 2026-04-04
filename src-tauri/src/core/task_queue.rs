@@ -281,6 +281,14 @@ async fn run_single_attempt(
     ffmpeg_sem: Arc<Semaphore>,
     whisper_sem: Arc<Semaphore>,
 ) -> anyhow::Result<()> {
+    let input_path = Path::new(file_path);
+    if !input_path.exists() {
+        return Err(anyhow::anyhow!(
+            "INPUT_NOT_FOUND: file does not exist: {}",
+            file_path
+        ));
+    }
+
     let temp_dir = local_temp_dir();
     let _ = std::fs::create_dir_all(&temp_dir);
     let wav_path = temp_dir.join(format!("{}.wav", task_id));
@@ -289,7 +297,17 @@ async fn run_single_attempt(
     set_running_phase(app, db, task_id, "extract_audio", 10, "extract audio start");
     {
         let _permit = ffmpeg_sem.acquire().await?;
-        ffmpeg::extract_audio(ffmpeg_path, Path::new(file_path), &wav_path, Some(&cancel_token)).await?;
+        ffmpeg::extract_audio(ffmpeg_path, input_path, &wav_path, Some(&cancel_token))
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "FFMPEG_STAGE_FAILED: ffmpeg={} input={} output={} err={}",
+                    ffmpeg_path.display(),
+                    input_path.display(),
+                    wav_path.display(),
+                    e
+                )
+            })?;
     }
 
     set_running_phase(app, db, task_id, "asr", 45, "asr start");
@@ -302,7 +320,17 @@ async fn run_single_attempt(
             &output_base,
             Some(&cancel_token),
         )
-        .await?
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "WHISPER_STAGE_FAILED: whisper={} model={} wav={} out={} err={}",
+                whisper_path.display(),
+                model_path.display(),
+                wav_path.display(),
+                output_base.display(),
+                e
+            )
+        })?
     };
 
     let (hits, word_lib_version, word_lib_snapshot) = if detect_violations {
@@ -487,10 +515,20 @@ fn map_error_code(msg: &str) -> (String, String) {
         ("FFMPEG_TIMEOUT".into(), msg.into())
     } else if msg.contains("FFMPEG_EXTRACT_FAILED") {
         ("FFMPEG_EXTRACT_FAILED".into(), msg.into())
+    } else if msg.contains("FFMPEG_OUTPUT_MISSING") {
+        ("FFMPEG_OUTPUT_MISSING".into(), msg.into())
+    } else if msg.contains("FFMPEG_STAGE_FAILED") {
+        ("FFMPEG_STAGE_FAILED".into(), msg.into())
     } else if msg.contains("WHISPER_TIMEOUT") {
         ("WHISPER_TIMEOUT".into(), msg.into())
     } else if msg.contains("WHISPER_ASR_FAILED") {
         ("WHISPER_ASR_FAILED".into(), msg.into())
+    } else if msg.contains("WHISPER_OUTPUT_MISSING") {
+        ("WHISPER_OUTPUT_MISSING".into(), msg.into())
+    } else if msg.contains("WHISPER_OUTPUT_READ_FAILED") {
+        ("WHISPER_OUTPUT_READ_FAILED".into(), msg.into())
+    } else if msg.contains("WHISPER_STAGE_FAILED") {
+        ("WHISPER_STAGE_FAILED".into(), msg.into())
     } else if msg.contains("WHISPER_PARSE_ERROR") {
         ("WHISPER_PARSE_ERROR".into(), msg.into())
     } else if msg.contains("WORD_LIB_INVALID") {
@@ -501,6 +539,8 @@ fn map_error_code(msg: &str) -> (String, String) {
         ("MODEL_NOT_FOUND".into(), msg.into())
     } else if msg.contains("DB_WRITE_FAILED") {
         ("DB_WRITE_FAILED".into(), msg.into())
+    } else if msg.contains("INPUT_NOT_FOUND") {
+        ("INPUT_NOT_FOUND".into(), msg.into())
     } else {
         ("TASK_EXEC_FAILED".into(), msg.into())
     }
