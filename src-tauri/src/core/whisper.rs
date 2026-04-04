@@ -336,7 +336,33 @@ fn read_json_text_with_fallback(path: &Path) -> Result<String> {
         return Ok(gbk_text.into_owned());
     }
 
-    bail!("stream did not contain valid UTF-8/UTF-16/GBK")
+    // Last resort: keep JSON structure and replace invalid bytes in text fields.
+    // whisper output can occasionally contain malformed UTF-8 bytes inside "text".
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_json_text_with_fallback;
+    use std::fs;
+
+    #[test]
+    fn read_json_with_invalid_utf8_fallbacks_lossy() {
+        // {"transcription":[{"text":"<invalid bytes>"}]}
+        let bytes: Vec<u8> = vec![
+            0x7B, 0x22, 0x74, 0x72, 0x61, 0x6E, 0x73, 0x63, 0x72, 0x69, 0x70, 0x74, 0x69, 0x6F, 0x6E, 0x22,
+            0x3A, 0x5B, 0x7B, 0x22, 0x74, 0x65, 0x78, 0x74, 0x22, 0x3A, 0x22, 0xE6, 0x89, 0x22, 0x7D, 0x5D,
+            0x7D,
+        ];
+        let path = std::env::temp_dir().join("whisper_invalid_utf8_test.json");
+        fs::write(&path, &bytes).expect("write temp file");
+
+        let content = read_json_text_with_fallback(&path).expect("decode should succeed");
+        let parsed: serde_json::Value = serde_json::from_str(&content).expect("json parse should succeed");
+        assert!(parsed.get("transcription").is_some());
+
+        let _ = fs::remove_file(&path);
+    }
 }
 
 #[cfg(windows)]
