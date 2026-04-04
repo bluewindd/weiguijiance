@@ -14,7 +14,8 @@ dist-ssr
 src-tauri/target/
 src-tauri/resources/ffmpeg.exe
 src-tauri/resources/whisper-cli.exe
-src-tauri/resources/cuda_dlls/
+src-tauri/resources/cuda_dlls/*
+!src-tauri/resources/cuda_dlls/placeholder.txt
 src-tauri/resources/models/
 
 # Editor directories and files

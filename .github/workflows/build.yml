@@ -45,6 +45,28 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+      # ── 5.1 Fail-fast 检查：Tauri 前后端版本主次号一致 ──────────
+      - name: Verify Tauri package versions
+        shell: pwsh
+        run: |
+          $apiVersion = node -p "require('./package-lock.json').packages['node_modules/@tauri-apps/api'].version"
+          $cliVersion = node -p "require('./package-lock.json').packages['node_modules/@tauri-apps/cli'].version"
+          $cargoLock = Get-Content "src-tauri/Cargo.lock" -Raw
+          if ($cargoLock -match 'name = "tauri"\r?\nversion = "([0-9]+\.[0-9]+\.[0-9]+)"') {
+            $rustTauriVersion = $matches[1]
+          } else {
+            throw "Cannot find tauri crate version in src-tauri/Cargo.lock"
+          }
+          $apiMinor = ($apiVersion -split '\.')[0..1] -join '.'
+          $cliMinor = ($cliVersion -split '\.')[0..1] -join '.'
+          $rustMinor = ($rustTauriVersion -split '\.')[0..1] -join '.'
+          Write-Host "Rust tauri: $rustTauriVersion"
+          Write-Host "NPM @tauri-apps/api: $apiVersion"
+          Write-Host "NPM @tauri-apps/cli: $cliVersion"
+          if ($apiMinor -ne $rustMinor -or $cliMinor -ne $rustMinor) {
+            throw "Tauri version mismatch: rust=$rustTauriVersion, api=$apiVersion, cli=$cliVersion"
+          }
+
       # ── 6. 下载 ffmpeg（静态版）─────────────────────────────────
       - name: Download ffmpeg
         shell: pwsh
@@ -61,6 +83,8 @@ jobs:
       - name: Download whisper-cli
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path "src-tauri\resources\cuda_dlls" | Out-Null
+          Set-Content -Path "src-tauri\resources\cuda_dlls\placeholder.txt" -Value "placeholder for tauri bundle"
           Write-Host "Downloading whisper-cpp release..."
           $url = "https://github.com/ggerganov/whisper.cpp/releases/download/v1.8.4/whisper-bin-x64.zip"
           Invoke-WebRequest -Uri $url -OutFile whisper.zip -UseBasicParsing
@@ -80,10 +104,6 @@ jobs:
                 Copy-Item $dll.FullName -Destination "src-tauri\resources\$($dll.Name)"
                 Write-Host "Copied dll: $($dll.Name)"
             }
-
-            # Create cuda_dlls folder and add a placeholder so Tauri's bundle glob doesn't crash
-            New-Item -ItemType Directory -Force -Path "src-tauri\resources\cuda_dlls"
-            New-Item -ItemType File -Force -Path "src-tauri\resources\cuda_dlls\placeholder.txt"
           } else {
             Write-Error "whisper-cli.exe not found in release package"
           }
@@ -119,7 +139,8 @@ jobs:
             "src-tauri\resources\models\ggml-small.bin",
             "src-tauri\resources\model_sha256.json",
             "src-tauri\resources\t2s_table.txt",
-            "src-tauri\resources\violation_words_default.json"
+            "src-tauri\resources\violation_words_default.json",
+            "src-tauri\resources\cuda_dlls\placeholder.txt"
           ) | ForEach-Object {
             $item = Get-Item $_ -ErrorAction SilentlyContinue
             if ($item) {
@@ -127,6 +148,11 @@ jobs:
             } else {
               Write-Error "MISSING: $_"
             }
+          }
+
+          $cudaFiles = Get-ChildItem "src-tauri\resources\cuda_dlls" -File -ErrorAction SilentlyContinue
+          if (-not $cudaFiles) {
+            Write-Error "MISSING: src-tauri\\resources\\cuda_dlls\\* has no files"
           }
 
       # ── 10. 构建 Tauri 安装包 ────────────────────────────────────
