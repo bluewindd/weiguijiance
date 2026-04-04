@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, fs, path::Path, path::PathBuf};
+use std::{collections::{HashMap, HashSet}, fs, path::Path, path::PathBuf};
 
 pub const SHARED_WORD_LIBRARY_PATH: &str = r"\\Lanfeng\拍摄素材\常用软件\violation_words.json";
 
@@ -18,13 +18,44 @@ pub struct WordLibrary {
 }
 
 pub fn parse_library(content: &str) -> Result<WordLibrary> {
-    let mut lib: WordLibrary = serde_json::from_str(content)
-        .map_err(|e| anyhow!("WORD_LIB_INVALID: {}", e))?;
-    if lib.words.is_empty() {
+    let value: serde_json::Value =
+        serde_json::from_str(content).map_err(|e| anyhow!("WORD_LIB_INVALID: {}", e))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| anyhow!("WORD_LIB_INVALID: top-level JSON must be object"))?;
+
+    let version = parse_version(obj.get("version"))?;
+    let updated_by = obj
+        .get("updated_by")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let (words, categories_from_words) = parse_words(obj.get("words"))?;
+    if words.is_empty() {
         bail!("WORD_LIB_INVALID: words must not be empty");
     }
-    lib.source = String::new();
-    lib.sha256 = calculate_sha256(content.as_bytes());
+
+    let mut categories = parse_categories(obj.get("categories"))?;
+    if let Some(from_words) = categories_from_words {
+        for (cat, cat_words) in from_words {
+            categories.entry(cat).or_default().extend(cat_words);
+        }
+    }
+
+    let categories = if categories.is_empty() {
+        None
+    } else {
+        Some(dedup_categories(categories))
+    };
+
+    let lib = WordLibrary {
+        version,
+        updated_by,
+        words,
+        categories,
+        source: String::new(),
+        sha256: calculate_sha256(content.as_bytes()),
+    };
     Ok(lib)
 }
 
@@ -99,6 +130,120 @@ fn calculate_sha256(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+fn parse_version(value: Option<&serde_json::Value>) -> Result<String> {
+    let Some(v) = value else {
+        bail!("WORD_LIB_INVALID: version is required");
+    };
+    if let Some(s) = v.as_str() {
+        return Ok(s.to_string());
+    }
+    if let Some(n) = v.as_i64() {
+        return Ok(n.to_string());
+    }
+    if let Some(n) = v.as_u64() {
+        return Ok(n.to_string());
+    }
+    if let Some(f) = v.as_f64() {
+        return Ok(f.to_string());
+    }
+    bail!("WORD_LIB_INVALID: version must be string/number")
+}
+
+fn parse_words(
+    words_value: Option<&serde_json::Value>,
+) -> Result<(Vec<String>, Option<HashMap<String, Vec<String>>>)> {
+    let Some(words_value) = words_value else {
+        bail!("WORD_LIB_INVALID: words is required");
+    };
+    let arr = words_value
+        .as_array()
+        .ok_or_else(|| anyhow!("WORD_LIB_INVALID: words must be array"))?;
+
+    let mut words = Vec::new();
+    let mut seen = HashSet::new();
+    let mut categories: HashMap<String, Vec<String>> = HashMap::new();
+
+    for item in arr {
+        match item {
+            serde_json::Value::String(s) => {
+                let w = s.trim();
+                if w.is_empty() {
+                    continue;
+                }
+                if seen.insert(w.to_string()) {
+                    words.push(w.to_string());
+                }
+            }
+            serde_json::Value::Object(map) => {
+                let enabled = map.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                if !enabled {
+                    continue;
+                }
+                let Some(word_str) = map.get("word").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let w = word_str.trim();
+                if w.is_empty() {
+                    continue;
+                }
+                if seen.insert(w.to_string()) {
+                    words.push(w.to_string());
+                }
+                if let Some(cat) = map.get("category").and_then(|v| v.as_str()) {
+                    let cat = cat.trim();
+                    if !cat.is_empty() {
+                        categories.entry(cat.to_string()).or_default().push(w.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let categories_opt = if categories.is_empty() {
+        None
+    } else {
+        Some(dedup_categories(categories))
+    };
+    Ok((words, categories_opt))
+}
+
+fn parse_categories(value: Option<&serde_json::Value>) -> Result<HashMap<String, Vec<String>>> {
+    let Some(value) = value else {
+        return Ok(HashMap::new());
+    };
+    let obj = value
+        .as_object()
+        .ok_or_else(|| anyhow!("WORD_LIB_INVALID: categories must be object"))?;
+    let mut out = HashMap::new();
+    for (k, v) in obj {
+        let arr = v
+            .as_array()
+            .ok_or_else(|| anyhow!("WORD_LIB_INVALID: categories[{}] must be array", k))?;
+        let mut words = Vec::new();
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let w = s.trim();
+                if !w.is_empty() {
+                    words.push(w.to_string());
+                }
+            }
+        }
+        if !words.is_empty() {
+            out.insert(k.clone(), words);
+        }
+    }
+    Ok(out)
+}
+
+fn dedup_categories(mut categories: HashMap<String, Vec<String>>) -> HashMap<String, Vec<String>> {
+    for words in categories.values_mut() {
+        let mut seen = HashSet::new();
+        words.retain(|w| seen.insert(w.clone()));
+    }
+    categories
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,5 +268,23 @@ mod tests {
         let json = r#"{"version":"2026-04-01","words":[]}"#;
         let result = parse_library(json);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_object_words_format_loads() {
+        let json = r#"{
+          "version": 1,
+          "words": [
+            {"word":"违禁A","category":"极限词","enabled":true},
+            {"word":"违禁B","category":"敏感词","enabled":false},
+            {"word":"违禁C","category":"极限词"}
+          ]
+        }"#;
+        let result = parse_library(json).expect("must parse");
+        assert_eq!(result.version, "1");
+        assert_eq!(result.words, vec!["违禁A".to_string(), "违禁C".to_string()]);
+        assert!(result.categories.is_some());
+        let cats = result.categories.unwrap();
+        assert_eq!(cats.get("极限词").map(|x| x.len()), Some(2));
     }
 }

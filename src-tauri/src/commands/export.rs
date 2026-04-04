@@ -32,20 +32,30 @@ struct ExportViolation {
     end_ms: Option<i64>,
 }
 
+#[derive(Debug)]
+struct ExportTranscript {
+    file_name: String,
+    seg_index: i64,
+    start_ms: i64,
+    end_ms: i64,
+    text: String,
+}
+
 #[tauri::command]
 pub async fn export_excel(
     db_state: State<'_, DbState>,
     task_ids: Vec<String>,
     output_dir: String,
 ) -> Result<String, String> {
-    let (tasks, violations) = {
+    let (tasks, violations, transcripts) = {
         let conn = db_state
             .conn
             .lock()
             .map_err(|e| format!("DB_WRITE_FAILED: {}", e))?;
         let tasks = query_tasks(&conn, &task_ids).map_err(|e| e.to_string())?;
         let violations = query_violations(&conn, &task_ids).map_err(|e| e.to_string())?;
-        (tasks, violations)
+        let transcripts = query_transcripts(&conn, &task_ids).map_err(|e| e.to_string())?;
+        (tasks, violations, transcripts)
     };
 
     let dir = if output_dir.trim().is_empty() {
@@ -59,7 +69,8 @@ pub async fn export_excel(
     let file_name = format!("违规检测结果_{}.xlsx", Local::now().format("%Y%m%d_%H%M%S"));
     let output = dir.join(file_name);
 
-    write_workbook(&output, &tasks, &violations).map_err(|e| format!("EXPORT_FAILED: {}", e))?;
+    write_workbook(&output, &tasks, &violations, &transcripts)
+        .map_err(|e| format!("EXPORT_FAILED: {}", e))?;
     Ok(output.display().to_string())
 }
 
@@ -172,10 +183,66 @@ fn query_violations(
     Ok(rows_out)
 }
 
+fn query_transcripts(
+    conn: &rusqlite::Connection,
+    task_ids: &[String],
+) -> anyhow::Result<Vec<ExportTranscript>> {
+    let mut rows_out = Vec::new();
+    if task_ids.is_empty() {
+        let mut stmt = conn.prepare(
+            "SELECT t.file_name, tr.seg_index, tr.start_ms, tr.end_ms, tr.text
+             FROM transcripts tr
+             JOIN tasks t ON t.id = tr.task_id
+             WHERE t.status = 'succeeded'
+             ORDER BY t.created_at ASC, tr.seg_index ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ExportTranscript {
+                file_name: r.get(0)?,
+                seg_index: r.get(1)?,
+                start_ms: r.get(2)?,
+                end_ms: r.get(3)?,
+                text: r.get(4)?,
+            })
+        })?;
+        for row in rows {
+            rows_out.push(row?);
+        }
+    } else {
+        let placeholders = std::iter::repeat("?")
+            .take(task_ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT t.file_name, tr.seg_index, tr.start_ms, tr.end_ms, tr.text
+             FROM transcripts tr
+             JOIN tasks t ON t.id = tr.task_id
+             WHERE t.id IN ({})
+             ORDER BY t.created_at ASC, tr.seg_index ASC",
+            placeholders
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(task_ids.iter()), |r| {
+            Ok(ExportTranscript {
+                file_name: r.get(0)?,
+                seg_index: r.get(1)?,
+                start_ms: r.get(2)?,
+                end_ms: r.get(3)?,
+                text: r.get(4)?,
+            })
+        })?;
+        for row in rows {
+            rows_out.push(row?);
+        }
+    }
+    Ok(rows_out)
+}
+
 fn write_workbook(
     output: &std::path::Path,
     tasks: &[ExportTask],
     violations: &[ExportViolation],
+    transcripts: &[ExportTranscript],
 ) -> Result<(), XlsxError> {
     let mut workbook = Workbook::new();
 
@@ -220,6 +287,23 @@ fn write_workbook(
         detail.write_string(row, 3, &v.context)?;
         detail.write_string(row, 4, &v.start_ms.map(|x| x.to_string()).unwrap_or_else(|| "-".into()))?;
         detail.write_string(row, 5, &v.end_ms.map(|x| x.to_string()).unwrap_or_else(|| "-".into()))?;
+    }
+
+    let transcript_sheet = workbook.add_worksheet();
+    transcript_sheet.set_name("转写")?;
+    transcript_sheet.write_string(0, 0, "文件名")?;
+    transcript_sheet.write_string(0, 1, "序号")?;
+    transcript_sheet.write_string(0, 2, "开始时间(ms)")?;
+    transcript_sheet.write_string(0, 3, "结束时间(ms)")?;
+    transcript_sheet.write_string(0, 4, "文本")?;
+
+    for (idx, t) in transcripts.iter().enumerate() {
+        let row = (idx + 1) as u32;
+        transcript_sheet.write_string(row, 0, &t.file_name)?;
+        transcript_sheet.write_number(row, 1, t.seg_index as f64)?;
+        transcript_sheet.write_number(row, 2, t.start_ms as f64)?;
+        transcript_sheet.write_number(row, 3, t.end_ms as f64)?;
+        transcript_sheet.write_string(row, 4, &t.text)?;
     }
 
     workbook.save(output)?;

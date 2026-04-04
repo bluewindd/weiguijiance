@@ -514,6 +514,10 @@ export default function App() {
         <div className={`task-list ${visibleTasks.length > 10 ? "task-list-scroll" : ""}`}>
           {visibleTasks.map((task) => (
             <article key={task.id} className="task-item">
+              {(() => {
+                const isTranscribeOnly = (task.model ?? "").endsWith(":transcribe");
+                return (
+                  <>
               <div className="task-main">
                 <div className="task-name">{task.fileName || task.filePath || task.id}</div>
                 <span className={`badge badge-${task.status}`}>{statusLabel(task.status)}</span>
@@ -550,7 +554,7 @@ export default function App() {
                   </button>
                 )}
 
-                {task.status === "succeeded" && (
+                {task.status === "succeeded" && !isTranscribeOnly && (
                   <button
                     type="button"
                     disabled={task.violationCnt <= 0}
@@ -633,6 +637,9 @@ export default function App() {
                   )}
                 </div>
               )}
+                  </>
+                );
+              })()}
             </article>
           ))}
           {visibleTasks.length === 0 && <div className="muted">暂无任务</div>}

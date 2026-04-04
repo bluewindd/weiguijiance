@@ -8,6 +8,7 @@ export interface Task {
   violationCnt: number;
   retryCount: number;
   createdAt: string;
+  model?: string;
   progress?: number;
   phase?: string;
   errorCode?: string;

@@ -17,6 +17,7 @@ pub struct TaskRow {
     pub violation_cnt: i64,
     pub retry_count: i64,
     pub created_at: String,
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,7 +92,7 @@ pub fn insert_tasks(conn: &Connection, file_paths: &[String], model: &str) -> Re
 
 pub fn list_tasks(conn: &Connection, limit: u32, offset: u32) -> Result<Vec<TaskRow>> {
     let mut stmt = conn.prepare(
-        "SELECT id, file_name, file_path, status, phase, error_code, error_msg, violation_cnt, retry_count, created_at
+        "SELECT id, file_name, file_path, status, phase, error_code, error_msg, violation_cnt, retry_count, created_at, model
          FROM tasks
          ORDER BY created_at DESC
          LIMIT ?1 OFFSET ?2",
@@ -109,6 +110,7 @@ pub fn list_tasks(conn: &Connection, limit: u32, offset: u32) -> Result<Vec<Task
                 violation_cnt: r.get(7)?,
                 retry_count: r.get(8)?,
                 created_at: r.get(9)?,
+                model: r.get(10)?,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
