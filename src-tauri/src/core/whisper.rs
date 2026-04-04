@@ -10,8 +10,7 @@ use std::{
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
+use tokio::io::AsyncReadExt;
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -77,24 +76,29 @@ pub async fn transcribe(
     hide_console_window(&mut cmd);
     let mut child = cmd.spawn()?;
 
+    let mut stderr_pipe = child.stderr.take();
     let status = if let Some(token) = cancel_token {
         tokio::select! {
             _ = token.cancelled() => {
                 let _ = child.kill().await;
                 bail!("TASK_CANCELED");
             }
-            result = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output()) => {
+            result = tokio::time::timeout(Duration::from_secs(180), child.wait()) => {
                 result.map_err(|_| anyhow!("{:?}", ErrorCode::WhisperTimeout))??
             }
         }
     } else {
-        tokio::time::timeout(Duration::from_secs(180), child.wait_with_output())
+        tokio::time::timeout(Duration::from_secs(180), child.wait())
             .await
             .map_err(|_| anyhow!("{:?}", ErrorCode::WhisperTimeout))??
     };
 
-    if !status.status.success() {
-        let stderr = String::from_utf8_lossy(&status.stderr);
+    if !status.success() {
+        let mut stderr_raw = Vec::new();
+        if let Some(mut pipe) = stderr_pipe.take() {
+            let _ = pipe.read_to_end(&mut stderr_raw).await;
+        }
+        let stderr = String::from_utf8_lossy(&stderr_raw);
         let tail = stderr
             .lines()
             .rev()
