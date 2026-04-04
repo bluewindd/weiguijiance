@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import type { DragDropEvent } from "@tauri-apps/api/webview";
 import type { CheckItem, Task, TaskStatus } from "./types";
 import "./App.css";
 
@@ -8,7 +10,7 @@ type LocalFile = {
   id: string;
   name: string;
   size: number;
-  path?: string;
+  path: string;
 };
 
 type Violation = {
@@ -32,6 +34,12 @@ type TaskProgressEvent = {
   taskId: string;
   progress: number;
   phase: string;
+};
+
+type PickedFileInfo = {
+  path: string;
+  name: string;
+  size: number;
 };
 
 const ACCEPTED_EXTS = new Set(["mp4", "mov", "avi", "mkv", "mp3", "wav"]);
@@ -92,7 +100,6 @@ export default function App() {
   const [violationMap, setViolationMap] = useState<Record<string, Violation[]>>({});
   const [loadingViolationTaskIds, setLoadingViolationTaskIds] = useState<Set<string>>(new Set());
 
-  const inputRef = useRef<HTMLInputElement>(null);
   const errorTimerRef = useRef<number | null>(null);
   const infoTimerRef = useRef<number | null>(null);
 
@@ -128,26 +135,22 @@ export default function App() {
     window.setTimeout(() => setInfoMessage(""), 220);
   };
 
-  const addFiles = (list: FileList | File[]) => {
-    const incoming = Array.from(list).map((f) => {
-      const path = (f as File & { path?: string }).path;
-      return {
-        id: `${path ?? f.name}-${f.size}-${Date.now()}-${Math.random()}`,
-        name: f.name,
-        size: f.size,
-        path,
-      } satisfies LocalFile;
-    });
+  const addFileInfos = (incoming: PickedFileInfo[]) => {
     setFiles((prev) => {
-      const seen = new Set(prev.map((p) => `${p.path ?? p.name}:${p.size}`));
+      const seen = new Set(prev.map((p) => `${p.path}:${p.size}`));
       const next = [...prev];
-      for (const f of incoming) {
-        const ext = f.name.split(".").pop()?.toLowerCase() ?? "";
+      for (const info of incoming) {
+        const ext = info.name.split(".").pop()?.toLowerCase() ?? "";
         if (!ACCEPTED_EXTS.has(ext)) continue;
-        const key = `${f.path ?? f.name}:${f.size}`;
+        const key = `${info.path}:${info.size}`;
         if (!seen.has(key)) {
           seen.add(key);
-          next.push(f);
+          next.push({
+            id: `${info.path}-${info.size}-${Date.now()}-${Math.random()}`,
+            name: info.name,
+            size: info.size,
+            path: info.path,
+          });
         }
       }
       return next;
@@ -181,6 +184,7 @@ export default function App() {
     let disposed = false;
     let unlistenStatus: UnlistenFn | undefined;
     let unlistenProgress: UnlistenFn | undefined;
+    let unlistenDragDrop: UnlistenFn | undefined;
     let timer: number | undefined;
 
     (async () => {
@@ -246,6 +250,25 @@ export default function App() {
         );
       });
 
+      unlistenDragDrop = await getCurrentWindow().onDragDropEvent(async (event) => {
+        const payload: DragDropEvent = event.payload;
+        if (payload.type === "drop") {
+          setDragOver(false);
+          try {
+            const infos = await invoke<PickedFileInfo[]>("inspect_media_paths", {
+              paths: payload.paths ?? [],
+            });
+            if (infos.length > 0) addFileInfos(infos);
+          } catch (e) {
+            showError(String(e));
+          }
+        } else if (payload.type === "over") {
+          setDragOver(true);
+        } else if (payload.type === "leave") {
+          setDragOver(false);
+        }
+      });
+
       timer = window.setInterval(() => void refreshTasks(), 5000);
     })();
 
@@ -254,6 +277,7 @@ export default function App() {
       if (timer) window.clearInterval(timer);
       if (unlistenStatus) unlistenStatus();
       if (unlistenProgress) unlistenProgress();
+      if (unlistenDragDrop) unlistenDragDrop();
       if (errorTimerRef.current) window.clearTimeout(errorTimerRef.current);
       if (infoTimerRef.current) window.clearTimeout(infoTimerRef.current);
     };
@@ -275,7 +299,7 @@ export default function App() {
   const handleStartDetect = async () => {
     setErrorMessage("");
     setInfoMessage("");
-    const paths = files.map((f) => f.path).filter(Boolean) as string[];
+    const paths = files.map((f) => f.path);
     if (paths.length === 0) {
       showError("当前环境未提供文件绝对路径，无法提交检测任务。");
       return;
@@ -290,6 +314,15 @@ export default function App() {
       showError(String(e));
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handlePickFiles = async () => {
+    try {
+      const infos = await invoke<PickedFileInfo[]>("pick_media_files");
+      if (infos.length > 0) addFileInfos(infos);
+    } catch (e) {
+      showError(String(e));
     }
   };
 
@@ -392,13 +425,13 @@ export default function App() {
         onDrop={(e) => {
           e.preventDefault();
           setDragOver(false);
-          if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files);
+          showInfo("请直接把文件拖到窗口内，或使用“选择文件”按钮");
         }}
       >
         <p>拖拽文件到此，或点击选择文件</p>
         <p className="muted">支持: mp4 / mov / avi / mkv / mp3 / wav</p>
         <div className="upload-actions">
-          <button type="button" onClick={() => inputRef.current?.click()}>
+          <button type="button" onClick={() => void handlePickFiles()}>
             选择文件
           </button>
           <select value={model} onChange={(e) => setModel(e.target.value as "small" | "large-v3-turbo")}>
@@ -409,17 +442,6 @@ export default function App() {
             {submitting ? "提交中..." : "开始检测"}
           </button>
         </div>
-        <input
-          ref={inputRef}
-          className="hidden-input"
-          type="file"
-          multiple
-          accept=".mp4,.mov,.avi,.mkv,.mp3,.wav"
-          onChange={(e) => {
-            if (e.target.files) addFiles(e.target.files);
-            e.currentTarget.value = "";
-          }}
-        />
         <ul className="selected-files">
           {files.map((f) => (
             <li key={f.id}>

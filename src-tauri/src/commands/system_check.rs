@@ -56,17 +56,51 @@ fn check_webview2() -> CheckItem {
         ])
         .output();
     if matches!(hkcu, Ok(o) if o.status.success()) {
-        CheckItem {
+        return CheckItem {
             name: "WebView2".into(),
             status: "ok".into(),
             message: "registry key found in HKCU".into(),
+        };
+    }
+
+    let runtime_paths = [
+        std::env::var("ProgramFiles(x86)")
+            .ok()
+            .map(|v| {
+                std::path::PathBuf::from(v)
+                    .join("Microsoft")
+                    .join("EdgeWebView")
+                    .join("Application")
+            }),
+        std::env::var("LOCALAPPDATA")
+            .ok()
+            .map(|v| {
+                std::path::PathBuf::from(v)
+                    .join("Microsoft")
+                    .join("EdgeWebView")
+                    .join("Application")
+            }),
+    ];
+
+    for base in runtime_paths.into_iter().flatten() {
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            for entry in entries.flatten() {
+                let exe = entry.path().join("msedgewebview2.exe");
+                if exe.is_file() {
+                    return CheckItem {
+                        name: "WebView2".into(),
+                        status: "ok".into(),
+                        message: format!("runtime found: {}", exe.display()),
+                    };
+                }
+            }
         }
-    } else {
-        CheckItem {
-            name: "WebView2".into(),
-            status: "fail".into(),
-            message: "registry key not found".into(),
-        }
+    }
+
+    CheckItem {
+        name: "WebView2".into(),
+        status: "warn".into(),
+        message: "registry key not found (runtime probe failed)".into(),
     }
 }
 

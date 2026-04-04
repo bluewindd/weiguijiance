@@ -6,6 +6,13 @@ use crate::db::DbState;
 use crate::core::task_queue::{QueueTask, TaskQueueState};
 use tauri::{AppHandle, Emitter, State};
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PickedFileInfo {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+}
+
 #[tauri::command]
 pub async fn submit_tasks(
     db_state: State<'_, DbState>,
@@ -155,4 +162,45 @@ pub async fn refresh_word_library(db_state: State<'_, DbState>) -> Result<serde_
       "wordCount": lib.words.len(),
       "sha256": lib.sha256
     }))
+}
+
+#[tauri::command]
+pub async fn pick_media_files() -> Result<Vec<PickedFileInfo>, String> {
+    let files = rfd::FileDialog::new()
+        .set_title("选择要检测的音视频文件")
+        .add_filter("媒体文件", &["mp4", "mov", "avi", "mkv", "mp3", "wav"])
+        .pick_files()
+        .unwrap_or_default();
+
+    Ok(to_file_infos(files.into_iter().map(|p| p.to_string_lossy().to_string()).collect()))
+}
+
+#[tauri::command]
+pub async fn inspect_media_paths(paths: Vec<String>) -> Result<Vec<PickedFileInfo>, String> {
+    Ok(to_file_infos(paths))
+}
+
+fn to_file_infos(paths: Vec<String>) -> Vec<PickedFileInfo> {
+    let mut out = Vec::new();
+    for raw in paths {
+        if raw.trim().is_empty() || !is_supported_media(&raw) {
+            continue;
+        }
+        let p = std::path::Path::new(&raw);
+        if !p.is_file() {
+            continue;
+        }
+        let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&raw)
+            .to_string();
+        out.push(PickedFileInfo {
+            path: p.to_string_lossy().to_string(),
+            name,
+            size,
+        });
+    }
+    out
 }

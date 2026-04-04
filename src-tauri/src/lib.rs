@@ -25,6 +25,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::detect::pick_media_files,
+            commands::detect::inspect_media_paths,
             commands::detect::submit_tasks,
             commands::detect::get_tasks,
             commands::detect::cancel_task,
