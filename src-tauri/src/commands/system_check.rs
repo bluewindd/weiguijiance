@@ -1,4 +1,5 @@
-use crate::core::resolve_resource_path;
+use crate::core::{has_nvidia_gpu, resolve_resource_path};
+use crate::core::model_manager::ensure_model;
 use crate::core::whisper;
 use crate::core::word_library;
 use crate::db::DbState;
@@ -182,14 +183,23 @@ fn check_binary(name: &str, file: &str) -> CheckItem {
 
 async fn check_backend() -> CheckItem {
     let whisper_path = resolve_whisper_runtime_path();
-    let model_path = resolve_resource_path("models/ggml-small.bin");
-    if !whisper_path.exists() || !model_path.exists() {
+    if !whisper_path.exists() {
         return CheckItem {
             name: "Backend".into(),
             status: "fail".into(),
-            message: "whisper/model missing for backend probe".into(),
+            message: "whisper runtime missing for backend probe".into(),
         };
     }
+    let model_path = match ensure_model("small").await {
+        Ok(p) => p,
+        Err(e) => {
+            return CheckItem {
+                name: "Backend".into(),
+                status: "warn".into(),
+                message: format!("small model unavailable: {}", e),
+            };
+        }
+    };
     let backend = whisper::detect_backend(&whisper_path, &model_path).await;
     CheckItem {
         name: "Backend".into(),
@@ -211,19 +221,6 @@ fn resolve_whisper_runtime_path() -> std::path::PathBuf {
     resolve_resource_path("whisper-cli.exe")
 }
 
-fn has_nvidia_gpu() -> bool {
-    let mut cmd = Command::new("nvidia-smi");
-    cmd.arg("-L");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    cmd.output()
-        .map(|o| o.status.success() && !o.stdout.is_empty())
-        .unwrap_or(false)
-}
-
 fn check_default_model_file() -> CheckItem {
     let p = resolve_resource_path("models/ggml-small.bin");
     if p.exists() {
@@ -235,8 +232,8 @@ fn check_default_model_file() -> CheckItem {
     } else {
         CheckItem {
             name: "DefaultModel".into(),
-            status: "fail".into(),
-            message: "ggml-small.bin missing".into(),
+            status: "warn".into(),
+            message: "ggml-small.bin not bundled (will use local/shared model)".into(),
         }
     }
 }

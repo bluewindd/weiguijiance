@@ -1,16 +1,16 @@
 :root {
-  --bg-primary: #0f1117;
-  --bg-secondary: #1a1d27;
-  --bg-tertiary: #242736;
-  --accent: #3b82f6;
-  --accent-hover: #2563eb;
+  --bg-primary: #0b1020;
+  --bg-secondary: #121a2e;
+  --bg-tertiary: #1a2540;
+  --accent: #4f8dff;
+  --accent-hover: #3f7df1;
   --success: #22c55e;
   --warning: #f59e0b;
   --danger: #ef4444;
   --queued: #94a3b8;
-  --text-primary: #f1f5f9;
-  --text-secondary: #94a3b8;
-  --border: #2d3148;
+  --text-primary: #e7eefc;
+  --text-secondary: #93a4c4;
+  --border: #293757;
 }
 
 * {
@@ -20,17 +20,17 @@
 body {
   margin: 0;
   min-height: 100vh;
-  background: radial-gradient(120% 120% at 90% 0%, #26324a 0%, var(--bg-primary) 60%);
+  background: radial-gradient(120% 120% at 90% 0%, #1c2c52 0%, var(--bg-primary) 62%);
   color: var(--text-primary);
-  font-family: "Microsoft YaHei", "微软雅黑", sans-serif;
+  font-family: "Segoe UI", "Microsoft YaHei", "微软雅黑", sans-serif;
 }
 
 .app {
-  max-width: 1200px;
+  max-width: 1320px;
   margin: 0 auto;
-  padding: 18px;
+  padding: 20px;
   display: grid;
-  gap: 16px;
+  gap: 14px;
 }
 
 .topbar {
@@ -38,9 +38,10 @@ body {
   align-items: center;
   justify-content: space-between;
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: 14px;
   padding: 14px 16px;
-  background: color-mix(in srgb, var(--bg-secondary) 88%, black 12%);
+  background: linear-gradient(180deg, rgba(23, 36, 63, 0.9), rgba(18, 27, 46, 0.92));
+  box-shadow: 0 12px 30px rgba(7, 12, 24, 0.42);
 }
 
 .selfcheck-alert {
@@ -96,7 +97,8 @@ body {
 
 .title-wrap h1 {
   margin: 0 0 6px;
-  font-size: 24px;
+  font-size: 36px;
+  letter-spacing: 0.5px;
 }
 
 .backend {
@@ -122,10 +124,11 @@ body {
 button,
 select {
   border: 1px solid var(--border);
-  background: #202637;
+  background: #1b2742;
   color: var(--text-primary);
-  border-radius: 8px;
-  padding: 8px 12px;
+  border-radius: 10px;
+  padding: 9px 13px;
+  transition: all 0.18s ease;
 }
 
 button {
@@ -134,6 +137,7 @@ button {
 
 button:hover {
   border-color: var(--accent);
+  background: #223259;
 }
 
 button:disabled {
@@ -143,9 +147,9 @@ button:disabled {
 
 .upload-zone {
   border: 1px dashed var(--border);
-  border-radius: 12px;
+  border-radius: 14px;
   padding: 18px;
-  background: color-mix(in srgb, var(--bg-secondary) 92%, black 8%);
+  background: linear-gradient(180deg, rgba(20, 30, 52, 0.9), rgba(16, 24, 44, 0.9));
 }
 
 .upload-zone.drag-over {
@@ -186,9 +190,10 @@ button:disabled {
 
 .task-panel {
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: 14px;
   padding: 12px;
-  background: color-mix(in srgb, var(--bg-secondary) 90%, black 10%);
+  background: linear-gradient(180deg, rgba(17, 25, 44, 0.95), rgba(12, 19, 35, 0.95));
+  box-shadow: 0 10px 24px rgba(5, 9, 18, 0.35);
 }
 
 .panel-head {
@@ -222,6 +227,11 @@ button:disabled {
 .task-search {
   min-width: 220px;
   flex: 1;
+  border: 1px solid var(--border);
+  background: #0f172a;
+  color: var(--text-primary);
+  border-radius: 10px;
+  padding: 9px 10px;
 }
 
 .archived-switch {
@@ -246,9 +256,9 @@ button:disabled {
 
 .task-item {
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 10px;
-  background: color-mix(in srgb, var(--bg-tertiary) 86%, black 14%);
+  background: linear-gradient(180deg, rgba(24, 34, 59, 0.9), rgba(19, 27, 47, 0.9));
   display: grid;
   gap: 8px;
 }
@@ -363,8 +373,12 @@ button:disabled {
 .violation-table td {
   border-bottom: 1px solid var(--border);
   text-align: left;
-  padding: 6px 8px;
+  padding: 7px 9px;
   vertical-align: top;
+}
+
+.violation-table th {
+  background: rgba(28, 42, 72, 0.72);
 }
 
 .footer-bar {

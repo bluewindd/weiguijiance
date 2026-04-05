@@ -558,7 +558,8 @@ export default function App() {
         .map((m) => Number((m.asrMs / m.audioMs).toFixed(2)));
       return ratios.length ? (ratios.reduce((a, b) => a + b, 0) / ratios.length).toFixed(2) : "-";
     })();
-    return { avgTotal, avgAsr, avgRtf };
+    const latest = perfMetrics[0];
+    return { avgTotal, avgAsr, avgRtf, latestBackend: latest.backend, latestBackendSource: latest.backendSource };
   }, [perfMetrics]);
 
   return (
@@ -837,6 +838,7 @@ export default function App() {
             <span>平均总耗时: {(perfSummary.avgTotal / 1000).toFixed(1)}s</span>
             <span>平均ASR耗时: {(perfSummary.avgAsr / 1000).toFixed(1)}s</span>
             <span>平均RTF(ASR/音频): {perfSummary.avgRtf}</span>
+            <span>最近任务后端: {perfSummary.latestBackend}（{perfSummary.latestBackendSource}）</span>
           </div>
         ) : (
           <div className="muted">暂无性能样本</div>

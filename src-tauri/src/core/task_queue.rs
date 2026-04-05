@@ -5,7 +5,7 @@ use crate::core::t2s::to_simplified;
 use crate::core::whisper;
 use crate::core::word_library;
 use crate::core::word_matcher;
-use crate::core::resolve_resource_path;
+use crate::core::{has_nvidia_gpu, resolve_resource_path};
 use crate::db::queries::{
     clear_task_outputs, get_task_detail, increment_retry_count, insert_task_log, insert_transcripts,
     insert_task_perf_metric, insert_violations, mark_task_success, update_task_status, upsert_backend_probe_cache,
@@ -869,19 +869,6 @@ async fn resolve_backend_with_cache(
     }
 
     (backend, "probe".into(), probe_ms)
-}
-
-fn has_nvidia_gpu() -> bool {
-    let mut cmd = std::process::Command::new("nvidia-smi");
-    cmd.arg("-L");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    cmd.output()
-        .map(|o| o.status.success() && !o.stdout.is_empty())
-        .unwrap_or(false)
 }
 
 fn map_error_code(msg: &str) -> (String, String) {

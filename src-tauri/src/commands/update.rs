@@ -42,14 +42,30 @@ pub async fn check_shared_update(app: AppHandle) -> Result<SharedUpdateInfo, Str
     let text = fs::read_to_string(&manifest_path).map_err(|e| format!("UPDATE_CHECK_FAILED: {}", e))?;
     let manifest: SharedUpdateManifest =
         serde_json::from_str(&text).map_err(|e| format!("UPDATE_MANIFEST_INVALID: {}", e))?;
-    let has_update = compare_versions(&manifest.version, &current_version) > 0;
+    let installer_path = PathBuf::from(&manifest.installer);
+    let version_newer = compare_versions(&manifest.version, &current_version) > 0;
+    let installer_ready = installer_path.exists();
+    let has_update = version_newer && installer_ready;
+    let notes = if version_newer && !installer_ready {
+        Some(format!(
+            "发现新版本 {}，但安装包不存在：{}",
+            manifest.version,
+            installer_path.display()
+        ))
+    } else {
+        manifest.notes
+    };
 
     Ok(SharedUpdateInfo {
         has_update,
         current_version,
         target_version: Some(manifest.version),
-        installer_path: Some(manifest.installer),
-        notes: manifest.notes,
+        installer_path: if installer_ready {
+            Some(manifest.installer)
+        } else {
+            None
+        },
+        notes,
         manifest_path: manifest_path.display().to_string(),
     })
 }
