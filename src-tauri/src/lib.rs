@@ -19,6 +19,14 @@ pub fn run() {
                 queue_state.clone(),
                 queue_rx,
             );
+            match core::task_queue::recover_pending_tasks(&db_state, &queue_state) {
+                Ok(requeued) => {
+                    if requeued > 0 {
+                        log::warn!("requeued {} pending tasks after app restart", requeued);
+                    }
+                }
+                Err(e) => log::warn!("recover pending tasks failed: {}", e),
+            }
             app.manage(db_state);
             app.manage(queue_state);
             log::info!("database initialized at {}", db_path.display());

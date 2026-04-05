@@ -9,7 +9,8 @@ use crate::core::{has_nvidia_gpu, resolve_resource_path};
 use crate::db::queries::{
     clear_task_outputs, get_task_detail, increment_retry_count, insert_task_log, insert_transcripts,
     insert_task_perf_metric, insert_violations, mark_task_success, update_task_status, upsert_backend_probe_cache,
-    upsert_word_library_snapshot, get_backend_probe_cache, TaskPerfMetricInput, TranscriptInput, ViolationInput,
+    upsert_word_library_snapshot, get_backend_probe_cache, list_recoverable_tasks, mark_running_tasks_recovered,
+    TaskPerfMetricInput, TranscriptInput, ViolationInput,
 };
 use crate::db::DbState;
 use chrono::{DateTime, Utc};
@@ -188,6 +189,32 @@ pub fn start_worker(app: AppHandle, db: DbState, queue: TaskQueueState, mut rx: 
             });
         }
     });
+}
+
+pub fn recover_pending_tasks(db: &DbState, queue: &TaskQueueState) -> Result<usize, String> {
+    let tasks = {
+        let conn = db
+            .conn
+            .lock()
+            .map_err(|e| format!("DB_WRITE_FAILED: {}", e))?;
+        let _ = mark_running_tasks_recovered(&conn);
+        list_recoverable_tasks(&conn).map_err(|e| e.to_string())?
+    };
+
+    let recovered_running = tasks.iter().filter(|t| t.status == "running").count();
+    for task in &tasks {
+        queue.enqueue(QueueTask {
+            task_id: task.id.clone(),
+        })?;
+    }
+    if recovered_running > 0 {
+        log::warn!(
+            "recovered {} running tasks after restart; requeued total {} tasks",
+            recovered_running,
+            tasks.len()
+        );
+    }
+    Ok(tasks.len())
 }
 
 async fn process_task(

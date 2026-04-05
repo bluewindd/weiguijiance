@@ -140,6 +140,12 @@ pub struct BackendProbeCache {
     pub probe_ms: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct RecoverableTask {
+    pub id: String,
+    pub status: String,
+}
+
 pub fn insert_tasks(conn: &Connection, file_paths: &[String], model: &str) -> Result<Vec<String>> {
     let now = Utc::now().to_rfc3339();
     let mut ids = Vec::with_capacity(file_paths.len());
@@ -610,6 +616,36 @@ pub fn list_task_perf_metrics(conn: &Connection, limit: u32) -> Result<Vec<TaskP
                 total_ms: r.get(13)?,
                 audio_ms: r.get(14)?,
                 created_at: r.get(15)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn mark_running_tasks_recovered(conn: &Connection) -> Result<i64> {
+    let now = Utc::now().to_rfc3339();
+    let affected = conn.execute(
+        "UPDATE tasks
+         SET status='queued', phase='recovered_after_restart', updated_at=?1
+         WHERE archived_at IS NULL AND status='running'",
+        params![now],
+    )?;
+    Ok(affected as i64)
+}
+
+pub fn list_recoverable_tasks(conn: &Connection) -> Result<Vec<RecoverableTask>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, status
+         FROM tasks
+         WHERE archived_at IS NULL
+           AND status IN ('queued', 'running')
+         ORDER BY created_at ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(RecoverableTask {
+                id: r.get(0)?,
+                status: r.get(1)?,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
