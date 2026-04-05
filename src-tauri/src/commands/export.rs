@@ -129,7 +129,7 @@ fn query_violations(
     let mut rows_out = Vec::new();
     if task_ids.is_empty() {
         let mut stmt = conn.prepare(
-            "SELECT t.file_name, v.word, v.category, v.context, v.start_ms, v.end_ms
+            "SELECT t.file_name, v.word, v.context, v.start_ms, v.end_ms
              FROM violations v
              JOIN tasks t ON t.id = v.task_id
              WHERE t.status = 'succeeded'
@@ -184,7 +184,7 @@ fn query_transcripts(
     let mut rows_out = Vec::new();
     if task_ids.is_empty() {
         let mut stmt = conn.prepare(
-            "SELECT t.file_name, tr.seg_index, tr.start_ms, tr.end_ms, tr.text
+            "SELECT t.file_name, tr.text
              FROM transcripts tr
              JOIN tasks t ON t.id = tr.task_id
              WHERE t.status = 'succeeded'
@@ -250,12 +250,16 @@ fn write_workbook(
     for (idx, t) in tasks.iter().enumerate() {
         let row = (idx + 1) as u32;
         summary.write_number(row, 0, (idx + 1) as f64)?;
-        summary.write_string(row, 1, &t.file_name)?;
-        summary.write_string(row, 2, &t.status)?;
+        summary.write_string(row, 1, &sanitize_excel_text(&t.file_name))?;
+        summary.write_string(row, 2, &sanitize_excel_text(&t.status))?;
         summary.write_number(row, 3, t.violation_cnt as f64)?;
-        summary.write_string(row, 4, t.finished_at.as_deref().unwrap_or("-"))?;
-        summary.write_string(row, 5, t.model.as_deref().unwrap_or("-"))?;
-        summary.write_string(row, 6, t.backend.as_deref().unwrap_or("-"))?;
+        summary.write_string(
+            row,
+            4,
+            &sanitize_excel_text(t.finished_at.as_deref().unwrap_or("-")),
+        )?;
+        summary.write_string(row, 5, &sanitize_excel_text(t.model.as_deref().unwrap_or("-")))?;
+        summary.write_string(row, 6, &sanitize_excel_text(t.backend.as_deref().unwrap_or("-")))?;
         let elapsed = compute_elapsed_sec(&t.created_at, t.finished_at.as_deref());
         summary.write_string(row, 7, &elapsed)?;
     }
@@ -269,20 +273,28 @@ fn write_workbook(
 
     for (idx, v) in violations.iter().enumerate() {
         let row = (idx + 1) as u32;
-        detail.write_string(row, 0, &v.file_name)?;
+        detail.write_string(row, 0, &sanitize_excel_text(&v.file_name))?;
         detail.write_string(row, 1, &format_time_range(v.start_ms, v.end_ms))?;
-        detail.write_string_with_format(row, 2, &v.word, &keyword_format)?;
-        detail.write_string_with_format(row, 3, &v.context, &wrap_format)?;
+        detail.write_string_with_format(row, 2, &sanitize_excel_text(&v.word), &keyword_format)?;
+        detail.write_string_with_format(row, 3, &sanitize_excel_text(&v.context), &wrap_format)?;
     }
 
     let transcript_sheet = workbook.add_worksheet();
     transcript_sheet.set_name("转写内容")?;
     transcript_sheet.write_string(0, 0, "文件名")?;
     transcript_sheet.write_string(0, 1, "转写文本")?;
-    for (idx, (file_name, text)) in merge_transcript_text(transcripts).into_iter().enumerate() {
-        let row = (idx + 1) as u32;
-        transcript_sheet.write_string(row, 0, &file_name)?;
-        transcript_sheet.write_string_with_format(row, 1, &text, &wrap_format)?;
+    let mut row = 1u32;
+    for (file_name, text) in merge_transcript_text(transcripts) {
+        for (chunk_idx, chunk) in split_excel_cell_chunks(&sanitize_excel_text(&text)).into_iter().enumerate() {
+            let display_name = if chunk_idx == 0 {
+                sanitize_excel_text(&file_name)
+            } else {
+                format!("{}（续{}）", sanitize_excel_text(&file_name), chunk_idx)
+            };
+            transcript_sheet.write_string(row, 0, &display_name)?;
+            transcript_sheet.write_string_with_format(row, 1, &chunk, &wrap_format)?;
+            row += 1;
+        }
     }
 
     workbook.save(output)?;
@@ -345,4 +357,44 @@ fn compute_elapsed_sec(created_at: &str, finished_at: Option<&str>) -> String {
         (Ok(c), Ok(f)) => f.signed_duration_since(c).num_seconds().to_string(),
         _ => "-".into(),
     }
+}
+
+fn sanitize_excel_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let code = ch as u32;
+        let is_valid = ch == '\t'
+            || ch == '\n'
+            || ch == '\r'
+            || (0x20..=0xD7FF).contains(&code)
+            || (0xE000..=0xFFFD).contains(&code)
+            || (0x10000..=0x10FFFF).contains(&code);
+        if is_valid {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn split_excel_cell_chunks(input: &str) -> Vec<String> {
+    const MAX_LEN: usize = 32767;
+    if input.chars().count() <= MAX_LEN {
+        return vec![input.to_string()];
+    }
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut count = 0usize;
+    for ch in input.chars() {
+        current.push(ch);
+        count += 1;
+        if count >= MAX_LEN {
+            chunks.push(current);
+            current = String::new();
+            count = 0;
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }

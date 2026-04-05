@@ -91,6 +91,18 @@ function mergeTask(base: Task | undefined, patch: Partial<Task>): Task {
   return { ...b, ...patch };
 }
 
+function formatMsTime(ms?: number): string {
+  if (ms === undefined || Number.isNaN(ms)) return "-";
+  const v = Math.max(0, Math.floor(ms));
+  const h = Math.floor(v / 3600000);
+  const m = Math.floor((v % 3600000) / 60000);
+  const s = Math.floor((v % 60000) / 1000);
+  const milli = v % 1000;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(
+    milli,
+  ).padStart(3, "0")}`;
+}
+
 export default function App() {
   const [files, setFiles] = useState<LocalFile[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -740,7 +752,7 @@ export default function App() {
                           <th>违规词</th>
                           <th>分类</th>
                           <th>上下文</th>
-                          <th>时间戳(ms)</th>
+                          <th>时间戳</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -750,7 +762,7 @@ export default function App() {
                             <td>{v.category || "-"}</td>
                             <td>{v.context}</td>
                             <td>
-                              {v.startMs ?? "-"} - {v.endMs ?? "-"}
+                              {formatMsTime(v.startMs)} - {formatMsTime(v.endMs)}
                             </td>
                           </tr>
                         ))}
@@ -778,8 +790,8 @@ export default function App() {
                         {(transcriptMap[task.id] ?? []).map((t) => (
                           <tr key={t.id}>
                             <td>{t.segIndex}</td>
-                            <td>{t.startMs}</td>
-                            <td>{t.endMs}</td>
+                            <td>{formatMsTime(t.startMs)}</td>
+                            <td>{formatMsTime(t.endMs)}</td>
                             <td>{t.text}</td>
                           </tr>
                         ))}
