@@ -26,6 +26,7 @@ struct ExportTask {
 struct ExportViolation {
     file_name: String,
     word: String,
+    severity: Option<i64>,
     context: String,
     start_ms: Option<i64>,
     end_ms: Option<i64>,
@@ -129,7 +130,7 @@ fn query_violations(
     let mut rows_out = Vec::new();
     if task_ids.is_empty() {
         let mut stmt = conn.prepare(
-            "SELECT t.file_name, v.word, v.context, v.start_ms, v.end_ms
+            "SELECT t.file_name, v.word, v.severity, v.context, v.start_ms, v.end_ms
              FROM violations v
              JOIN tasks t ON t.id = v.task_id
              WHERE t.status = 'succeeded'
@@ -139,9 +140,10 @@ fn query_violations(
             Ok(ExportViolation {
                 file_name: r.get(0)?,
                 word: r.get(1)?,
-                context: r.get(2)?,
-                start_ms: r.get(3)?,
-                end_ms: r.get(4)?,
+                severity: r.get(2)?,
+                context: r.get(3)?,
+                start_ms: r.get(4)?,
+                end_ms: r.get(5)?,
             })
         })?;
         for row in rows {
@@ -153,7 +155,7 @@ fn query_violations(
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT t.file_name, v.word, v.context, v.start_ms, v.end_ms
+            "SELECT t.file_name, v.word, v.severity, v.context, v.start_ms, v.end_ms
              FROM violations v
              JOIN tasks t ON t.id = v.task_id
              WHERE t.id IN ({})
@@ -165,9 +167,10 @@ fn query_violations(
             Ok(ExportViolation {
                 file_name: r.get(0)?,
                 word: r.get(1)?,
-                context: r.get(2)?,
-                start_ms: r.get(3)?,
-                end_ms: r.get(4)?,
+                severity: r.get(2)?,
+                context: r.get(3)?,
+                start_ms: r.get(4)?,
+                end_ms: r.get(5)?,
             })
         })?;
         for row in rows {
@@ -234,6 +237,22 @@ fn write_workbook(
 ) -> Result<(), XlsxError> {
     let mut workbook = Workbook::new();
     let keyword_format = Format::new().set_bold().set_font_color(Color::Red);
+    let keyword_format_high = Format::new()
+        .set_bold()
+        .set_font_color(Color::White)
+        .set_background_color(Color::RGB(0xB91C1C));
+    let keyword_format_medium = Format::new()
+        .set_bold()
+        .set_font_color(Color::RGB(0xB45309))
+        .set_background_color(Color::RGB(0xFEF3C7));
+    let severity_format_high = Format::new()
+        .set_bold()
+        .set_font_color(Color::White)
+        .set_background_color(Color::RGB(0x7F1D1D));
+    let severity_format_medium = Format::new()
+        .set_bold()
+        .set_font_color(Color::RGB(0x92400E))
+        .set_background_color(Color::RGB(0xFDE68A));
     let wrap_format = Format::new().set_text_wrap();
 
     let summary = workbook.add_worksheet();
@@ -268,15 +287,26 @@ fn write_workbook(
     detail.set_name("违规内容")?;
     detail.write_string(0, 0, "文件名")?;
     detail.write_string(0, 1, "时间")?;
-    detail.write_string(0, 2, "关键词")?;
-    detail.write_string(0, 3, "上下文")?;
+    detail.write_string(0, 2, "严重等级")?;
+    detail.write_string(0, 3, "关键词")?;
+    detail.write_string(0, 4, "上下文")?;
 
     for (idx, v) in violations.iter().enumerate() {
         let row = (idx + 1) as u32;
         detail.write_string(row, 0, &sanitize_excel_text(&v.file_name))?;
         detail.write_string(row, 1, &format_time_range(v.start_ms, v.end_ms))?;
-        detail.write_string_with_format(row, 2, &sanitize_excel_text(&v.word), &keyword_format)?;
-        detail.write_string_with_format(row, 3, &sanitize_excel_text(&v.context), &wrap_format)?;
+        let severity_label = severity_label(v.severity);
+        match v.severity.unwrap_or(1) {
+            s if s >= 5 => detail.write_string_with_format(row, 2, severity_label, &severity_format_high)?,
+            s if s >= 3 => detail.write_string_with_format(row, 2, severity_label, &severity_format_medium)?,
+            _ => detail.write_string(row, 2, severity_label)?,
+        };
+        match v.severity.unwrap_or(1) {
+            s if s >= 5 => detail.write_string_with_format(row, 3, &sanitize_excel_text(&v.word), &keyword_format_high)?,
+            s if s >= 3 => detail.write_string_with_format(row, 3, &sanitize_excel_text(&v.word), &keyword_format_medium)?,
+            _ => detail.write_string_with_format(row, 3, &sanitize_excel_text(&v.word), &keyword_format)?,
+        };
+        detail.write_string_with_format(row, 4, &sanitize_excel_text(&v.context), &wrap_format)?;
     }
 
     let transcript_sheet = workbook.add_worksheet();
@@ -397,4 +427,13 @@ fn split_excel_cell_chunks(input: &str) -> Vec<String> {
         chunks.push(current);
     }
     chunks
+}
+
+fn severity_label(severity: Option<i64>) -> &'static str {
+    match severity.unwrap_or(1) {
+        s if s >= 5 => "S5-严重",
+        s if s >= 3 => "S3-高危",
+        2 => "S2-中等",
+        _ => "S1-一般",
+    }
 }

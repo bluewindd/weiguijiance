@@ -1,5 +1,12 @@
 export type TaskStatus = "queued" | "running" | "succeeded" | "failed" | "canceled";
 
+export interface LocalFile {
+  id: string;
+  name: string;
+  size: number;
+  path: string;
+}
+
 export interface Task {
   id: string;
   fileName: string;
@@ -54,4 +61,42 @@ export interface CheckItem {
   name: string;
   status: "ok" | "warn" | "fail";
   message: string;
+}
+
+export interface Violation {
+  id: number;
+  taskId: string;
+  word: string;
+  category?: string;
+  severity?: number;
+  context: string;
+  startMs?: number;
+  endMs?: number;
+}
+
+export interface Transcript {
+  id: number;
+  taskId: string;
+  segIndex: number;
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
+export interface ScanMediaResult {
+  files: Array<{
+    path: string;
+    name: string;
+    size: number;
+  }>;
+  warnings: string[];
+  scannedRoots: number;
+  visitedDirs: number;
+}
+
+export interface AppSettings {
+  defaultModel: "small" | "large-v3-turbo";
+  defaultMode: "detect" | "transcribe";
+  autoCheckUpdate: boolean;
+  skippedUpdateVersion?: string | null;
 }

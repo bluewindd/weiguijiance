@@ -535,7 +535,7 @@ async fn run_single_attempt(
         word_lib_load_ms = lib_load_start.elapsed().as_millis() as i64;
 
         let match_start = Instant::now();
-        let hits = word_matcher::match_violations(&segments, &word_lib.words);
+        let hits = word_matcher::match_violations(&segments, &word_lib);
         match_ms = match_start.elapsed().as_millis() as i64;
         (
             hits,
@@ -567,6 +567,7 @@ async fn run_single_attempt(
         .map(|h| ViolationInput {
             word: h.word.clone(),
             category: h.category.clone(),
+            severity: h.severity,
             context: h.context.clone(),
             start_ms: h.start_ms,
             end_ms: h.end_ms,

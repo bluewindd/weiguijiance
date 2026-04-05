@@ -4,8 +4,10 @@ use crate::db::queries::{
     reset_task_for_retry, restore_all_archived_tasks, TaskListQuery, TaskPerfMetricRow, TaskRow, TranscriptRow,
     ViolationRow,
 };
-use crate::db::DbState;
 use crate::core::task_queue::{QueueTask, TaskQueueState};
+use crate::db::DbState;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, State};
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -13,6 +15,15 @@ pub struct PickedFileInfo {
     pub path: String,
     pub name: String,
     pub size: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanMediaResult {
+    pub files: Vec<PickedFileInfo>,
+    pub warnings: Vec<String>,
+    pub scanned_roots: usize,
+    pub visited_dirs: usize,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -276,7 +287,14 @@ pub async fn pick_media_files() -> Result<Vec<PickedFileInfo>, String> {
 
 #[tauri::command]
 pub async fn inspect_media_paths(paths: Vec<String>) -> Result<Vec<PickedFileInfo>, String> {
-    Ok(to_file_infos(paths))
+    Ok(scan_media_paths_internal(paths).files)
+}
+
+#[tauri::command]
+pub async fn scan_media_paths(paths: Vec<String>) -> Result<ScanMediaResult, String> {
+    tauri::async_runtime::spawn_blocking(move || scan_media_paths_internal(paths))
+        .await
+        .map_err(|e| format!("SCAN_MEDIA_FAILED: {}", e))
 }
 
 fn to_file_infos(paths: Vec<String>) -> Vec<PickedFileInfo> {
@@ -302,4 +320,145 @@ fn to_file_infos(paths: Vec<String>) -> Vec<PickedFileInfo> {
         });
     }
     out
+}
+
+const MAX_SCAN_WARNINGS: usize = 120;
+
+fn scan_media_paths_internal(paths: Vec<String>) -> ScanMediaResult {
+    let mut result = ScanMediaResult {
+        files: Vec::new(),
+        warnings: Vec::new(),
+        scanned_roots: 0,
+        visited_dirs: 0,
+    };
+    let mut seen_files = HashSet::new();
+    let mut seen_dirs = HashSet::new();
+
+    for raw in paths {
+        let Some(source) = normalize_source_path(&raw) else {
+            continue;
+        };
+        result.scanned_roots += 1;
+        let path = PathBuf::from(&source);
+        if path.is_file() {
+            append_media_file(&path, &mut result.files, &mut seen_files);
+            continue;
+        }
+        if path.is_dir() {
+            scan_dir_recursive(
+                &path,
+                &mut result.files,
+                &mut result.warnings,
+                &mut result.visited_dirs,
+                &mut seen_files,
+                &mut seen_dirs,
+            );
+            continue;
+        }
+        push_scan_warning(
+            &mut result.warnings,
+            format!("路径不可访问或不存在：{}", source),
+        );
+    }
+
+    result
+}
+
+fn normalize_source_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn scan_dir_recursive(
+    root: &Path,
+    files: &mut Vec<PickedFileInfo>,
+    warnings: &mut Vec<String>,
+    visited_dirs: &mut usize,
+    seen_files: &mut HashSet<String>,
+    seen_dirs: &mut HashSet<String>,
+) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let dir_key = dir.to_string_lossy().to_lowercase();
+        if !seen_dirs.insert(dir_key) {
+            continue;
+        }
+        *visited_dirs += 1;
+
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(v) => v,
+            Err(e) => {
+                push_scan_warning(
+                    warnings,
+                    format!("目录无法访问：{} ({})", dir.display(), e),
+                );
+                continue;
+            }
+        };
+
+        for entry in entries {
+            let entry = match entry {
+                Ok(v) => v,
+                Err(e) => {
+                    push_scan_warning(
+                        warnings,
+                        format!("读取目录项失败：{} ({})", dir.display(), e),
+                    );
+                    continue;
+                }
+            };
+            let path = entry.path();
+            let file_type = match entry.file_type() {
+                Ok(v) => v,
+                Err(e) => {
+                    push_scan_warning(
+                        warnings,
+                        format!("读取类型失败：{} ({})", path.display(), e),
+                    );
+                    continue;
+                }
+            };
+            if file_type.is_dir() {
+                stack.push(path);
+            } else if file_type.is_file() {
+                append_media_file(&path, files, seen_files);
+            }
+        }
+    }
+}
+
+fn append_media_file(path: &Path, files: &mut Vec<PickedFileInfo>, seen_files: &mut HashSet<String>) {
+    let raw = path.to_string_lossy().to_string();
+    if !is_supported_media(&raw) {
+        return;
+    }
+    let key = raw.to_lowercase();
+    if !seen_files.insert(key) {
+        return;
+    }
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&raw)
+        .to_string();
+    files.push(PickedFileInfo {
+        path: raw,
+        name,
+        size,
+    });
+}
+
+fn push_scan_warning(warnings: &mut Vec<String>, warning: String) {
+    if warnings.len() < MAX_SCAN_WARNINGS {
+        warnings.push(warning);
+        return;
+    }
+    if warnings.len() == MAX_SCAN_WARNINGS {
+        warnings.push("警告过多，后续已省略。".to_string());
+    }
 }

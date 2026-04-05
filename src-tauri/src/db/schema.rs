@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS violations (
   task_id     TEXT NOT NULL,
   word        TEXT NOT NULL,
   category    TEXT,
+  severity    INTEGER,
   context     TEXT NOT NULL,
   start_ms    INTEGER,
   end_ms      INTEGER,
@@ -94,12 +95,19 @@ CREATE TABLE IF NOT EXISTS task_perf_metrics (
   FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS app_settings (
+  key        TEXT PRIMARY KEY,
+  value      TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_archived_created ON tasks(archived_at, created_at);
 CREATE INDEX IF NOT EXISTS idx_violations_task ON violations(task_id);
 CREATE INDEX IF NOT EXISTS idx_transcripts_task ON transcripts(task_id);
 CREATE INDEX IF NOT EXISTS idx_perf_task_created ON task_perf_metrics(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_app_settings_updated_at ON app_settings(updated_at);
 "#;
 
 pub fn apply_pragmas(conn: &Connection) -> Result<()> {
@@ -115,20 +123,30 @@ PRAGMA busy_timeout=5000;
 
 pub fn create_tables(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA_SQL)?;
-    ensure_task_column(conn, "archived_at", "TEXT")?;
-    ensure_task_column(conn, "archive_reason", "TEXT")?;
+    ensure_table_column(conn, "tasks", "archived_at", "TEXT")?;
+    ensure_table_column(conn, "tasks", "archive_reason", "TEXT")?;
+    ensure_table_column(conn, "violations", "severity", "INTEGER")?;
     Ok(())
 }
 
-fn ensure_task_column(conn: &Connection, column_name: &str, column_type: &str) -> Result<()> {
-    let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
+fn ensure_table_column(
+    conn: &Connection,
+    table_name: &str,
+    column_name: &str,
+    column_type: &str,
+) -> Result<()> {
+    let pragma = format!("PRAGMA table_info({})", table_name);
+    let mut stmt = conn.prepare(&pragma)?;
     let columns = stmt
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     if columns.iter().any(|c| c == column_name) {
         return Ok(());
     }
-    let sql = format!("ALTER TABLE tasks ADD COLUMN {} {}", column_name, column_type);
+    let sql = format!(
+        "ALTER TABLE {} ADD COLUMN {} {}",
+        table_name, column_name, column_type
+    );
     conn.execute_batch(&sql)?;
     Ok(())
 }

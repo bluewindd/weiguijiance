@@ -3,34 +3,28 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { DragDropEvent } from "@tauri-apps/api/webview";
-import type { CheckItem, SharedUpdateInfo, Task, TaskPage, TaskPerfMetric, TaskStatus } from "./types";
+import type {
+  AppSettings,
+  CheckItem,
+  LocalFile,
+  ScanMediaResult,
+  SharedUpdateInfo,
+  Task,
+  TaskPage,
+  TaskPerfMetric,
+  TaskStatus,
+  Transcript,
+  Violation,
+} from "./types";
+import { PerformancePanel } from "./components/PerformancePanel";
+import { SelfCheckPanel } from "./components/SelfCheckPanel";
+import { TaskCenterPanel } from "./components/TaskCenterPanel";
+import { SettingsModal } from "./components/SettingsModal";
+import { UpdateBanner } from "./components/UpdateBanner";
+import { UpdateCenterPanel } from "./components/UpdateCenterPanel";
+import { WorkspaceTabs } from "./components/WorkspaceTabs";
+import { WorkspaceUploadPanel } from "./components/WorkspaceUploadPanel";
 import "./App.css";
-
-type LocalFile = {
-  id: string;
-  name: string;
-  size: number;
-  path: string;
-};
-
-type Violation = {
-  id: number;
-  taskId: string;
-  word: string;
-  category?: string;
-  context: string;
-  startMs?: number;
-  endMs?: number;
-};
-
-type Transcript = {
-  id: number;
-  taskId: string;
-  segIndex: number;
-  startMs: number;
-  endMs: number;
-  text: string;
-};
 
 type TaskStatusEvent = {
   taskId: string;
@@ -53,6 +47,12 @@ type PickedFileInfo = {
 };
 
 const ACCEPTED_EXTS = new Set(["mp4", "mov", "avi", "mkv", "mp3", "wav"]);
+const DEFAULT_SETTINGS: AppSettings = {
+  defaultModel: "small",
+  defaultMode: "detect",
+  autoCheckUpdate: true,
+  skippedUpdateVersion: null,
+};
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -129,6 +129,17 @@ export default function App() {
   const [expandedTranscripts, setExpandedTranscripts] = useState<Record<string, boolean>>({});
   const [transcriptMap, setTranscriptMap] = useState<Record<string, Transcript[]>>({});
   const [loadingTranscriptTaskIds, setLoadingTranscriptTaskIds] = useState<Set<string>>(new Set());
+  const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(new Set());
+  const [activeWorkspace, setActiveWorkspace] = useState<"workspace" | "tasks" | "system">("workspace");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [appSettings, setAppSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [pendingSettings, setPendingSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [updateInfo, setUpdateInfo] = useState<SharedUpdateInfo | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateError, setUpdateError] = useState("");
+  const [pathBatchInput, setPathBatchInput] = useState("");
+  const [scanningPathBatch, setScanningPathBatch] = useState(false);
+  const [scanWarnings, setScanWarnings] = useState<string[]>([]);
 
   const errorTimerRef = useRef<number | null>(null);
   const infoTimerRef = useRef<number | null>(null);
@@ -171,6 +182,64 @@ export default function App() {
     if (infoTimerRef.current) window.clearTimeout(infoTimerRef.current);
     setInfoVisible(false);
     window.setTimeout(() => setInfoMessage(""), 220);
+  };
+
+  const loadAppSettings = async (): Promise<AppSettings> => {
+    try {
+      const loaded = await invoke<AppSettings>("get_app_settings");
+      const normalized: AppSettings = {
+        defaultModel: loaded.defaultModel === "large-v3-turbo" ? "large-v3-turbo" : "small",
+        defaultMode: loaded.defaultMode === "transcribe" ? "transcribe" : "detect",
+        autoCheckUpdate: loaded.autoCheckUpdate !== false,
+        skippedUpdateVersion: loaded.skippedUpdateVersion ?? null,
+      };
+      setAppSettings(normalized);
+      setPendingSettings(normalized);
+      setModel(normalized.defaultModel);
+      setTaskMode(normalized.defaultMode);
+      return normalized;
+    } catch {
+      setAppSettings(DEFAULT_SETTINGS);
+      setPendingSettings(DEFAULT_SETTINGS);
+      return DEFAULT_SETTINGS;
+    }
+  };
+
+  const persistAppSettings = async (next: AppSettings) => {
+    const saved = await invoke<AppSettings>("save_app_settings", { settings: next });
+    setAppSettings(saved);
+    setPendingSettings(saved);
+    setModel(saved.defaultModel);
+    setTaskMode(saved.defaultMode);
+    return saved;
+  };
+
+  const runUpdateCheck = async (opts?: { silent?: boolean; skipVersion?: string | null }) => {
+    try {
+      setUpdateChecking(true);
+      setUpdateError("");
+      const update = await invoke<SharedUpdateInfo>("check_shared_update");
+      if (!update.hasUpdate) {
+        setUpdateInfo(update);
+        if (!opts?.silent) showInfo("当前已是最新版本");
+        return update;
+      }
+      if (opts?.skipVersion && update.targetVersion === opts.skipVersion) {
+        setUpdateInfo({ ...update, hasUpdate: false });
+        if (!opts?.silent) showInfo(`已跳过版本 ${opts.skipVersion}`);
+        return update;
+      }
+      setUpdateInfo(update);
+      if (!opts?.silent) showInfo(`检测到新版本 ${update.targetVersion}`);
+      return update;
+    } catch (e) {
+      const msg = String(e);
+      setUpdateError(msg);
+      if (!opts?.silent) showError(msg);
+      return null;
+    } finally {
+      setUpdateChecking(false);
+    }
   };
 
   const addFileInfos = (incoming: PickedFileInfo[]) => {
@@ -292,20 +361,9 @@ export default function App() {
         }
       }
 
-      try {
-        const update = await invoke<SharedUpdateInfo>("check_shared_update");
-        if (update.hasUpdate && update.installerPath) {
-          const ok = window.confirm(
-            `检测到新版本 ${update.targetVersion}（当前 ${update.currentVersion}）。\n是否现在安装更新？\n${update.notes ? `\n更新说明：${update.notes}` : ""}`,
-          );
-          if (ok) {
-            await invoke("install_shared_update", { installerPath: update.installerPath });
-            showInfo("正在安装更新，程序即将自动退出");
-            return;
-          }
-        }
-      } catch {
-        // 共享目录不可用时忽略
+      const settings = await loadAppSettings();
+      if (settings.autoCheckUpdate) {
+        await runUpdateCheck({ silent: true, skipVersion: settings.skippedUpdateVersion ?? null });
       }
 
       await refreshTasks();
@@ -391,6 +449,19 @@ export default function App() {
   const visibleTasks = useMemo(() => tasks, [tasks]);
 
   useEffect(() => {
+    setSelectedTaskIds((prev) => {
+      if (prev.size === 0) return prev;
+      const visible = new Set(visibleTasks.map((t) => t.id));
+      const next = new Set<string>();
+      prev.forEach((id) => {
+        if (visible.has(id)) next.add(id);
+      });
+      if (next.size === prev.size) return prev;
+      return next;
+    });
+  }, [visibleTasks]);
+
+  useEffect(() => {
     hasActiveTaskRef.current = tasks.some((t) => t.status === "queued" || t.status === "running");
   }, [tasks]);
 
@@ -432,6 +503,39 @@ export default function App() {
     }
   };
 
+  const handleScanPathBatch = async () => {
+    const paths = pathBatchInput
+      .split(/\r?\n/)
+      .map((v) => v.trim())
+      .filter((v) => v.length > 0);
+    if (paths.length === 0) {
+      showInfo("请先输入至少一个路径（每行一个）");
+      return;
+    }
+    setScanningPathBatch(true);
+    setScanWarnings([]);
+    try {
+      const result = await invoke<ScanMediaResult>("scan_media_paths", { paths });
+      if (result.files.length > 0) {
+        addFileInfos(result.files);
+      }
+      setScanWarnings(result.warnings ?? []);
+      if (result.files.length === 0 && (result.warnings?.length ?? 0) === 0) {
+        showInfo("扫描完成，但未发现可导入的媒体文件");
+      } else {
+        showInfo(
+          `扫描完成：新增 ${result.files.length} 个文件，扫描目录 ${result.visitedDirs} 个${
+            result.warnings.length > 0 ? `，警告 ${result.warnings.length} 条` : ""
+          }`,
+        );
+      }
+    } catch (e) {
+      showError(String(e));
+    } finally {
+      setScanningPathBatch(false);
+    }
+  };
+
   const handleCancel = async (taskId: string) => {
     try {
       await invoke("cancel_task", { taskId });
@@ -449,12 +553,116 @@ export default function App() {
     }
   };
 
-  const handleExport = async () => {
+  const handleExport = async (taskIds: string[] = []) => {
     try {
       const outputDir = await invoke<string | null>("pick_export_dir");
       if (!outputDir) return;
-      const output = await invoke<string>("export_excel", { taskIds: [], outputDir });
+      const output = await invoke<string>("export_excel", { taskIds, outputDir });
       showInfo(`导出完成: ${output}`);
+    } catch (e) {
+      showError(String(e));
+    }
+  };
+
+  const toggleSelectTask = (taskId: string) => {
+    setSelectedTaskIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(taskId)) {
+        next.delete(taskId);
+      } else {
+        next.add(taskId);
+      }
+      return next;
+    });
+  };
+
+  const handleSelectAllVisible = () => {
+    setSelectedTaskIds(new Set(visibleTasks.map((t) => t.id)));
+  };
+
+  const handleClearSelected = () => {
+    setSelectedTaskIds(new Set());
+  };
+
+  const handleExportSelected = async () => {
+    const ids = Array.from(selectedTaskIds);
+    if (ids.length === 0) {
+      showInfo("请先选择任务");
+      return;
+    }
+    await handleExport(ids);
+  };
+
+  const handleRetrySelected = async () => {
+    const retryTargets = visibleTasks.filter(
+      (t) => selectedTaskIds.has(t.id) && (t.status === "failed" || t.status === "canceled"),
+    );
+    if (retryTargets.length === 0) {
+      showInfo("所选任务中没有可重试项");
+      return;
+    }
+    try {
+      await Promise.all(retryTargets.map((t) => invoke("retry_task", { taskId: t.id })));
+      showInfo(`已提交 ${retryTargets.length} 条任务重试`);
+      await refreshTasks();
+    } catch (e) {
+      showError(String(e));
+    }
+  };
+
+  const handleArchiveSelected = async () => {
+    const ids = visibleTasks
+      .filter((t) => selectedTaskIds.has(t.id) && (t.status === "succeeded" || t.status === "failed" || t.status === "canceled"))
+      .map((t) => t.id);
+    if (ids.length === 0) {
+      showInfo("所选任务中没有可归档项");
+      return;
+    }
+    try {
+      const res = await invoke<{ affected: number }>("archive_tasks", { taskIds: ids, reason: "manual-selected" });
+      showInfo(`已归档 ${res.affected} 条任务`);
+      setSelectedTaskIds(new Set());
+      await refreshTasks();
+    } catch (e) {
+      showError(String(e));
+    }
+  };
+
+  const handleSaveSettings = async () => {
+    try {
+      const saved = await persistAppSettings(pendingSettings);
+      showInfo("设置已保存");
+      if (saved.autoCheckUpdate) {
+        await runUpdateCheck({ silent: true, skipVersion: saved.skippedUpdateVersion ?? null });
+      } else {
+        setUpdateInfo(null);
+      }
+    } catch (e) {
+      showError(String(e));
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (!updateInfo?.installerPath) {
+      showError("未找到可安装更新包");
+      return;
+    }
+    try {
+      await invoke("install_shared_update", { installerPath: updateInfo.installerPath });
+      showInfo("正在安装更新，程序即将自动退出");
+    } catch (e) {
+      showError(String(e));
+    }
+  };
+
+  const handleSkipUpdateVersion = async () => {
+    if (!updateInfo?.targetVersion) return;
+    const next = { ...pendingSettings, skippedUpdateVersion: updateInfo.targetVersion };
+    setPendingSettings(next);
+    try {
+      await persistAppSettings(next);
+      showInfo(`已跳过版本 ${updateInfo.targetVersion}`);
+      setUpdateInfo((prev) => (prev ? { ...prev, hasUpdate: false } : prev));
     } catch (e) {
       showError(String(e));
     }
@@ -547,6 +755,12 @@ export default function App() {
   };
 
   const failCount = checkItems.filter((c) => c.status === "fail").length;
+  const hasPendingUpdate = useMemo(() => {
+    if (!updateInfo?.hasUpdate) return false;
+    if (!updateInfo.targetVersion) return false;
+    return updateInfo.targetVersion !== (appSettings.skippedUpdateVersion ?? null);
+  }, [appSettings.skippedUpdateVersion, updateInfo]);
+
   const perfSummary = useMemo(() => {
     if (perfMetrics.length === 0) return null;
     const avg = (arr: number[]) => Math.round(arr.reduce((a, b) => a + b, 0) / arr.length);
@@ -569,287 +783,120 @@ export default function App() {
           <h1>元盟商贸 · 违规词检测</h1>
           <span className={`backend backend-${backendStatus}`}>{backendText}</span>
         </div>
-        <button className="ghost-btn" type="button">
+        <button className="ghost-btn" type="button" onClick={() => setSettingsOpen(true)}>
           设置
         </button>
       </header>
 
-      {failCount > 0 && <div className="selfcheck-alert">有 {failCount} 项自检失败，请检查运行环境</div>}
+      <WorkspaceTabs active={activeWorkspace} onChange={setActiveWorkspace} />
+      <UpdateBanner
+        updateInfo={updateInfo}
+        visible={hasPendingUpdate}
+        onInstall={() => void handleInstallUpdate()}
+        onSkipVersion={() => void handleSkipUpdateVersion()}
+        onLater={() => setSettingsOpen(true)}
+      />
 
-      <section className="selfcheck-wrap">
-        <button className="selfcheck-toggle" type="button" onClick={() => setChecksExpanded((v) => !v)}>
-          自检详情 {checksExpanded ? "收起" : "展开"}
-        </button>
-        {checksExpanded && (
-          <div className="selfcheck-panel">
-            {checkItems.map((item) => (
-              <div className="selfcheck-item" key={`${item.name}-${item.message}`}>
-                <span className={`selfcheck-icon icon-${item.status}`}>
-                  {item.status === "ok" ? "✓" : item.status === "warn" ? "⚠" : "✗"}
-                </span>
-                <span className="selfcheck-name">{item.name}</span>
-                <span className="muted">{item.message}</span>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
+      {failCount > 0 && activeWorkspace !== "tasks" && (
+        <div className="selfcheck-alert">有 {failCount} 项自检失败，请检查运行环境</div>
+      )}
 
-      <section
-        className={`upload-zone ${dragOver ? "drag-over" : ""}`}
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragOver(true);
-        }}
-        onDragLeave={() => setDragOver(false)}
-        onDrop={(e) => {
-          e.preventDefault();
-          setDragOver(false);
-          showInfo("请直接把文件拖到窗口内，或使用“选择文件”按钮");
-        }}
-      >
-        <p>拖拽文件到此，或点击选择文件</p>
-        <p className="muted">支持: mp4 / mov / avi / mkv / mp3 / wav</p>
-        <div className="upload-actions">
-          <button type="button" onClick={() => void handlePickFiles()}>
-            选择文件
-          </button>
-          <select value={model} onChange={(e) => setModel(e.target.value as "small" | "large-v3-turbo")}>
-            <option value="small">small（推荐·速度优先）</option>
-            <option value="large-v3-turbo">large-v3-turbo（高精度·较慢）</option>
-          </select>
-          <select value={taskMode} onChange={(e) => setTaskMode(e.target.value as "detect" | "transcribe")}>
-            <option value="detect">违规检测</option>
-            <option value="transcribe">仅转写</option>
-          </select>
-          <button type="button" onClick={handleStartDetect} disabled={submitting || files.length === 0}>
-            {submitting ? "提交中..." : taskMode === "transcribe" ? "开始转写" : "开始检测"}
-          </button>
-        </div>
-        {model === "large-v3-turbo" && (
-          <p className="muted">
-            该模型体积较大，若报 MODEL_NOT_FOUND，请按错误信息中的下载链接下载并放到指定目录。
-          </p>
-        )}
-        <ul className="selected-files">
-          {files.map((f) => (
-            <li key={f.id}>
-              <span>{f.name}</span>
-              <span className="muted">{formatSize(f.size)}</span>
-            </li>
-          ))}
-        </ul>
-      </section>
+      {activeWorkspace !== "tasks" && (
+        <SelfCheckPanel
+          checkItems={checkItems}
+          checksExpanded={checksExpanded}
+          onToggle={() => setChecksExpanded((v) => !v)}
+        />
+      )}
 
-      <section className="task-panel">
-        <div className="panel-head">
-          <h2>任务列表（{visibleTasks.length}/{totalTasks}）</h2>
-          <div className="panel-actions">
-            <button type="button" onClick={() => void refreshTasks()}>
-              刷新
-            </button>
-            <button type="button" onClick={() => void handleArchiveCompleted()}>
-              清理已完成
-            </button>
-            <button type="button" onClick={() => void handleArchiveVisibleTerminal()}>
-              清理当前筛选
-            </button>
-            {includeArchived && (
-              <button type="button" onClick={() => void handleRestoreArchived()}>
-                恢复历史
-              </button>
-            )}
-          </div>
-        </div>
+      {activeWorkspace === "workspace" && (
+        <WorkspaceUploadPanel
+          dragOver={dragOver}
+          model={model}
+          taskMode={taskMode}
+          submitting={submitting}
+          files={files}
+          onDragOverChange={setDragOver}
+          onDropHint={() => showInfo("请直接把文件拖到窗口内，或使用“选择文件”按钮")}
+          onPickFiles={() => void handlePickFiles()}
+          onModelChange={setModel}
+          onTaskModeChange={setTaskMode}
+          onStart={() => void handleStartDetect()}
+          pathBatchInput={pathBatchInput}
+          scanningPaths={scanningPathBatch}
+          scanWarnings={scanWarnings}
+          onPathBatchInputChange={setPathBatchInput}
+          onScanPathBatch={() => void handleScanPathBatch()}
+          formatSize={formatSize}
+        />
+      )}
 
-        <div className="task-filters">
-          <select
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value as "all" | TaskStatus)}
-          >
-            <option value="all">全部状态</option>
-            <option value="queued">队列中</option>
-            <option value="running">进行中</option>
-            <option value="succeeded">已完成</option>
-            <option value="failed">失败</option>
-            <option value="canceled">已取消</option>
-          </select>
-          <input
-            className="task-search"
-            value={keyword}
-            placeholder="按文件名搜索"
-            onChange={(e) => setKeyword(e.target.value)}
+      {activeWorkspace === "tasks" && (
+        <TaskCenterPanel
+          visibleTasks={visibleTasks}
+          totalTasks={totalTasks}
+          selectedTaskIds={selectedTaskIds}
+          includeArchived={includeArchived}
+          statusFilter={statusFilter}
+          keyword={keyword}
+          expandedViolations={expandedViolations}
+          violationMap={violationMap}
+          loadingViolationTaskIds={loadingViolationTaskIds}
+          expandedTranscripts={expandedTranscripts}
+          transcriptMap={transcriptMap}
+          loadingTranscriptTaskIds={loadingTranscriptTaskIds}
+          onSelectAllVisible={handleSelectAllVisible}
+          onClearSelected={handleClearSelected}
+          onExportSelected={() => void handleExportSelected()}
+          onRetrySelected={() => void handleRetrySelected()}
+          onArchiveSelected={() => void handleArchiveSelected()}
+          onRefresh={() => void refreshTasks()}
+          onArchiveCompleted={() => void handleArchiveCompleted()}
+          onArchiveVisibleTerminal={() => void handleArchiveVisibleTerminal()}
+          onRestoreArchived={() => void handleRestoreArchived()}
+          onStatusFilterChange={setStatusFilter}
+          onKeywordChange={setKeyword}
+          onIncludeArchivedChange={setIncludeArchived}
+          onToggleSelectTask={toggleSelectTask}
+          onCancelTask={handleCancel}
+          onRetryTask={handleRetry}
+          onToggleTranscripts={(task) => void toggleTranscripts(task)}
+          onToggleViolations={(task) => void toggleViolations(task)}
+          onArchiveOneTask={(taskId) => void archiveOneTask(taskId)}
+          statusLabel={statusLabel}
+          formatMsTime={formatMsTime}
+        />
+      )}
+
+      {activeWorkspace === "system" && (
+        <>
+          <UpdateCenterPanel
+            updateChecking={updateChecking}
+            updateError={updateError}
+            updateInfo={updateInfo}
+            hasPendingUpdate={hasPendingUpdate}
+            onCheckUpdate={() => void runUpdateCheck({ skipVersion: appSettings.skippedUpdateVersion ?? null })}
           />
-          <label className="archived-switch">
-            <input
-              type="checkbox"
-              checked={includeArchived}
-              onChange={(e) => setIncludeArchived(e.target.checked)}
-            />
-            显示历史（已清理）
-          </label>
-        </div>
 
-        <div className={`task-list ${visibleTasks.length > 10 ? "task-list-scroll" : ""}`}>
-          {visibleTasks.map((task) => (
-            <article key={task.id} className="task-item">
-              {(() => {
-                const isTranscribeOnly = (task.model ?? "").endsWith(":transcribe");
-                return (
-                  <>
-              <div className="task-main">
-                <div className="task-name">{task.fileName || task.filePath || task.id}</div>
-                <span className={`badge badge-${task.status}`}>{statusLabel(task.status)}</span>
-                {task.archivedAt && <span className="badge badge-archived">历史</span>}
-                <span className="violation-count">违规词: {task.violationCnt ?? 0}</span>
-              </div>
+          <PerformancePanel perfSummary={perfSummary} onRefresh={() => void refreshPerfMetrics()} />
+        </>
+      )}
 
-              {task.status === "running" ? (
-                <div className="progress-wrap">
-                  <div className="progress-bar">
-                    <div className="progress-fill" style={{ width: `${task.progress ?? 0}%` }} />
-                  </div>
-                  <span className="muted">
-                    {task.phase ?? "处理中"} {task.progress ?? 0}%
-                  </span>
-                </div>
-              ) : null}
-
-              <div className="task-actions">
-                {(task.status === "running" || task.status === "queued") && (
-                  <button type="button" onClick={() => handleCancel(task.id)}>
-                    取消
-                  </button>
-                )}
-
-                {(task.status === "failed" || task.status === "canceled") && (
-                  <button type="button" onClick={() => handleRetry(task.id)}>
-                    重试
-                  </button>
-                )}
-
-                {task.status === "succeeded" && (
-                  <button type="button" onClick={() => void toggleTranscripts(task)}>
-                    {expandedTranscripts[task.id] ? "收起转写" : "查看转写"}
-                  </button>
-                )}
-
-                {task.status === "succeeded" && !isTranscribeOnly && (
-                  <button
-                    type="button"
-                    disabled={task.violationCnt <= 0}
-                    onClick={() => void toggleViolations(task)}
-                  >
-                    {expandedViolations[task.id] ? "收起" : "查看"}
-                  </button>
-                )}
-
-                {(task.status === "failed" || task.status === "succeeded" || task.status === "canceled") && (
-                  <button className="icon-btn" type="button" onClick={() => void archiveOneTask(task.id)}>
-                    ×
-                  </button>
-                )}
-
-                {task.status === "failed" && task.errorCode && (
-                  <span className="error-code">{task.errorCode}</span>
-                )}
-              </div>
-              {task.status === "failed" && task.errorMsg && (
-                <div className="task-error-msg muted">{task.errorMsg}</div>
-              )}
-
-              {expandedViolations[task.id] && (
-                <div className="violation-panel">
-                  {loadingViolationTaskIds.has(task.id) ? (
-                    <div className="muted">加载中...</div>
-                  ) : (
-                    <table className="violation-table">
-                      <thead>
-                        <tr>
-                          <th>违规词</th>
-                          <th>分类</th>
-                          <th>上下文</th>
-                          <th>时间戳</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {(violationMap[task.id] ?? []).map((v) => (
-                          <tr key={v.id}>
-                            <td>{v.word}</td>
-                            <td>{v.category || "-"}</td>
-                            <td>{v.context}</td>
-                            <td>
-                              {formatMsTime(v.startMs)} - {formatMsTime(v.endMs)}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  )}
-                </div>
-              )}
-
-              {expandedTranscripts[task.id] && (
-                <div className="violation-panel">
-                  {loadingTranscriptTaskIds.has(task.id) ? (
-                    <div className="muted">加载中...</div>
-                  ) : (
-                    <table className="violation-table">
-                      <thead>
-                        <tr>
-                          <th>序号</th>
-                          <th>开始(ms)</th>
-                          <th>结束(ms)</th>
-                          <th>文本</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {(transcriptMap[task.id] ?? []).map((t) => (
-                          <tr key={t.id}>
-                            <td>{t.segIndex}</td>
-                            <td>{formatMsTime(t.startMs)}</td>
-                            <td>{formatMsTime(t.endMs)}</td>
-                            <td>{t.text}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  )}
-                </div>
-              )}
-                  </>
-                );
-              })()}
-            </article>
-          ))}
-          {visibleTasks.length === 0 && <div className="muted">暂无任务</div>}
-        </div>
-      </section>
-
-      <section className="task-panel">
-        <div className="panel-head">
-          <h2>性能看板（最近20条）</h2>
-          <button type="button" onClick={() => void refreshPerfMetrics()}>
-            刷新
-          </button>
-        </div>
-        {perfSummary ? (
-          <div className="perf-summary">
-            <span>平均总耗时: {(perfSummary.avgTotal / 1000).toFixed(1)}s</span>
-            <span>平均ASR耗时: {(perfSummary.avgAsr / 1000).toFixed(1)}s</span>
-            <span>平均RTF(ASR/音频): {perfSummary.avgRtf}</span>
-            <span>最近任务后端: {perfSummary.latestBackend}（{perfSummary.latestBackendSource}）</span>
-          </div>
-        ) : (
-          <div className="muted">暂无性能样本</div>
-        )}
-      </section>
+      <SettingsModal
+        open={settingsOpen}
+        pendingSettings={pendingSettings}
+        onClose={() => setSettingsOpen(false)}
+        onSave={() => void handleSaveSettings()}
+        onCheckUpdate={() => void runUpdateCheck({ skipVersion: pendingSettings.skippedUpdateVersion ?? null })}
+        onChange={setPendingSettings}
+      />
 
       <footer className="footer-bar">
         <span>已选文件: {files.length}</span>
+        <span>已选任务: {selectedTaskIds.size}</span>
         <span>队列中: {counts.queued}</span>
         <span>已完成: {counts.done}</span>
-        <button type="button" onClick={handleExport}>
+        <button type="button" onClick={() => void handleExport(Array.from(selectedTaskIds))}>
           导出
         </button>
       </footer>

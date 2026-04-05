@@ -27,6 +27,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::detect::pick_media_files,
             commands::detect::inspect_media_paths,
+            commands::detect::scan_media_paths,
             commands::detect::submit_tasks,
             commands::detect::get_tasks,
             commands::detect::cancel_task,
@@ -38,6 +39,8 @@ pub fn run() {
             commands::detect::restore_archived_tasks,
             commands::detect::get_perf_metrics,
             commands::detect::refresh_word_library,
+            commands::settings::get_app_settings,
+            commands::settings::save_app_settings,
             commands::system_check::run_system_check,
             commands::update::check_shared_update,
             commands::update::install_shared_update,

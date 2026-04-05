@@ -59,6 +59,7 @@ pub struct ViolationRow {
     pub task_id: String,
     pub word: String,
     pub category: Option<String>,
+    pub severity: Option<i64>,
     pub context: String,
     pub start_ms: Option<i64>,
     pub end_ms: Option<i64>,
@@ -87,6 +88,7 @@ pub struct TranscriptInput {
 pub struct ViolationInput {
     pub word: String,
     pub category: Option<String>,
+    pub severity: Option<i64>,
     pub context: String,
     pub start_ms: i64,
     pub end_ms: i64,
@@ -333,12 +335,12 @@ pub fn insert_violations(conn: &mut Connection, task_id: &str, rows: &[Violation
     let tx = conn.transaction()?;
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO violations (task_id, word, category, context, start_ms, end_ms, seg_index)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO violations (task_id, word, category, severity, context, start_ms, end_ms, seg_index)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         for r in rows {
             stmt.execute(params![
-                task_id, r.word, r.category, r.context, r.start_ms, r.end_ms, r.seg_index
+                task_id, r.word, r.category, r.severity, r.context, r.start_ms, r.end_ms, r.seg_index
             ])?;
         }
     }
@@ -364,7 +366,7 @@ pub fn insert_task_log(
 
 pub fn list_violations(conn: &Connection, task_id: &str) -> Result<Vec<ViolationRow>> {
     let mut stmt = conn.prepare(
-        "SELECT id, task_id, word, category, context, start_ms, end_ms
+        "SELECT id, task_id, word, category, severity, context, start_ms, end_ms
          FROM violations WHERE task_id = ?1 ORDER BY id ASC",
     )?;
     let rows = stmt
@@ -374,9 +376,10 @@ pub fn list_violations(conn: &Connection, task_id: &str) -> Result<Vec<Violation
                 task_id: r.get(1)?,
                 word: r.get(2)?,
                 category: r.get(3)?,
-                context: r.get(4)?,
-                start_ms: r.get(5)?,
-                end_ms: r.get(6)?,
+                severity: r.get(4)?,
+                context: r.get(5)?,
+                start_ms: r.get(6)?,
+                end_ms: r.get(7)?,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -611,4 +614,27 @@ pub fn list_task_perf_metrics(conn: &Connection, limit: u32) -> Result<Vec<TaskP
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+pub fn get_app_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+    let mut stmt = conn.prepare("SELECT value FROM app_settings WHERE key = ?1 LIMIT 1")?;
+    let mut rows = stmt.query(params![key])?;
+    if let Some(r) = rows.next()? {
+        Ok(Some(r.get(0)?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn upsert_app_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO app_settings (key, value, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = excluded.updated_at",
+        params![key, value, now],
+    )?;
+    Ok(())
 }

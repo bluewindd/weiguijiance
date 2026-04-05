@@ -26,9 +26,17 @@ pub struct WordLibrary {
     pub words: Vec<String>,
     pub categories: Option<HashMap<String, Vec<String>>>,
     #[serde(default)]
+    pub word_meta: HashMap<String, WordMeta>,
+    #[serde(default)]
     pub source: String,
     #[serde(default)]
     pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WordMeta {
+    pub category: Option<String>,
+    pub severity: Option<i64>,
 }
 
 pub fn parse_library(content: &str) -> Result<WordLibrary> {
@@ -44,9 +52,14 @@ pub fn parse_library(content: &str) -> Result<WordLibrary> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let (words, categories_from_words) = parse_words(obj.get("words"))?;
+    let (words, categories_from_words, mut word_meta) = parse_words(obj.get("words"))?;
     if words.is_empty() {
         bail!("WORD_LIB_INVALID: words must not be empty");
+    }
+
+    let extra_word_meta = parse_word_meta(obj.get("word_meta"))?;
+    for (word, meta) in extra_word_meta {
+        merge_word_meta_entry(&mut word_meta, word, meta);
     }
 
     let mut categories = parse_categories(obj.get("categories"))?;
@@ -67,6 +80,7 @@ pub fn parse_library(content: &str) -> Result<WordLibrary> {
         updated_by,
         words,
         categories,
+        word_meta,
         source: String::new(),
         sha256: calculate_sha256(content.as_bytes()),
     };
@@ -149,6 +163,9 @@ pub fn save_local_cache(lib: &WordLibrary) -> Result<()> {
     if let Some(categories) = &lib.categories {
         obj.insert("categories".into(), serde_json::to_value(categories)?);
     }
+    if !lib.word_meta.is_empty() {
+        obj.insert("word_meta".into(), serde_json::to_value(&lib.word_meta)?);
+    }
     fs::write(cache_path, serde_json::to_vec_pretty(&serde_json::Value::Object(obj))?)?;
     Ok(())
 }
@@ -194,7 +211,7 @@ fn parse_version(value: Option<&serde_json::Value>) -> Result<String> {
 
 fn parse_words(
     words_value: Option<&serde_json::Value>,
-) -> Result<(Vec<String>, Option<HashMap<String, Vec<String>>>)> {
+) -> Result<(Vec<String>, Option<HashMap<String, Vec<String>>>, HashMap<String, WordMeta>)> {
     let Some(words_value) = words_value else {
         bail!("WORD_LIB_INVALID: words is required");
     };
@@ -205,6 +222,7 @@ fn parse_words(
     let mut words = Vec::new();
     let mut seen = HashSet::new();
     let mut categories: HashMap<String, Vec<String>> = HashMap::new();
+    let mut word_meta: HashMap<String, WordMeta> = HashMap::new();
 
     for item in arr {
         match item {
@@ -232,11 +250,19 @@ fn parse_words(
                 if seen.insert(w.to_string()) {
                     words.push(w.to_string());
                 }
+                let mut meta = WordMeta::default();
                 if let Some(cat) = map.get("category").and_then(|v| v.as_str()) {
-                    let cat = cat.trim();
+                    let cat = cat.trim().to_string();
                     if !cat.is_empty() {
-                        categories.entry(cat.to_string()).or_default().push(w.to_string());
+                        categories.entry(cat.clone()).or_default().push(w.to_string());
+                        meta.category = Some(cat);
                     }
+                }
+                if let Some(severity) = parse_severity_value(map.get("severity")) {
+                    meta.severity = Some(severity);
+                }
+                if meta.category.is_some() || meta.severity.is_some() {
+                    merge_word_meta_entry(&mut word_meta, w.to_string(), meta);
                 }
             }
             _ => {}
@@ -248,7 +274,7 @@ fn parse_words(
     } else {
         Some(dedup_categories(categories))
     };
-    Ok((words, categories_opt))
+    Ok((words, categories_opt, word_meta))
 }
 
 fn parse_categories(value: Option<&serde_json::Value>) -> Result<HashMap<String, Vec<String>>> {
@@ -285,6 +311,67 @@ fn dedup_categories(mut categories: HashMap<String, Vec<String>>) -> HashMap<Str
         words.retain(|w| seen.insert(w.clone()));
     }
     categories
+}
+
+fn parse_word_meta(value: Option<&serde_json::Value>) -> Result<HashMap<String, WordMeta>> {
+    let Some(value) = value else {
+        return Ok(HashMap::new());
+    };
+    let obj = value
+        .as_object()
+        .ok_or_else(|| anyhow!("WORD_LIB_INVALID: word_meta must be object"))?;
+    let mut out = HashMap::new();
+    for (word, raw_meta) in obj {
+        let mut meta = WordMeta::default();
+        if let Some(meta_obj) = raw_meta.as_object() {
+            if let Some(cat) = meta_obj.get("category").and_then(|v| v.as_str()) {
+                let trimmed = cat.trim();
+                if !trimmed.is_empty() {
+                    meta.category = Some(trimmed.to_string());
+                }
+            }
+            if let Some(severity) = parse_severity_value(meta_obj.get("severity")) {
+                meta.severity = Some(severity);
+            }
+        }
+        if meta.category.is_some() || meta.severity.is_some() {
+            merge_word_meta_entry(&mut out, word.to_string(), meta);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_severity_value(value: Option<&serde_json::Value>) -> Option<i64> {
+    let raw = value?;
+    let parsed = if let Some(v) = raw.as_i64() {
+        Some(v)
+    } else if let Some(v) = raw.as_u64() {
+        i64::try_from(v).ok()
+    } else if let Some(v) = raw.as_str() {
+        v.trim().parse::<i64>().ok()
+    } else {
+        None
+    }?;
+    Some(parsed.clamp(1, 5))
+}
+
+fn merge_word_meta_entry(map: &mut HashMap<String, WordMeta>, word: String, incoming: WordMeta) {
+    match map.get_mut(&word) {
+        Some(existing) => {
+            if existing.category.is_none() {
+                existing.category = incoming.category;
+            }
+            existing.severity = match (existing.severity, incoming.severity) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (None, Some(b)) => Some(b),
+                (Some(a), None) => Some(a),
+                (None, None) => None,
+            };
+        }
+        None => {
+            map.insert(word, incoming);
+        }
+    }
 }
 
 #[cfg(test)]
