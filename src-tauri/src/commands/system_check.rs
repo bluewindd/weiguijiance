@@ -35,7 +35,7 @@ pub async fn run_system_check(db_state: State<'_, DbState>) -> Result<Vec<CheckI
 }
 
 fn check_whisper_runtime() -> CheckItem {
-    let whisper_path = resolve_resource_path("whisper-cli.exe");
+    let whisper_path = resolve_whisper_runtime_path();
     if !whisper_path.exists() {
         return CheckItem {
             name: "WhisperRuntime".into(),
@@ -181,7 +181,7 @@ fn check_binary(name: &str, file: &str) -> CheckItem {
 }
 
 async fn check_backend() -> CheckItem {
-    let whisper_path = resolve_resource_path("whisper-cli.exe");
+    let whisper_path = resolve_whisper_runtime_path();
     let model_path = resolve_resource_path("models/ggml-small.bin");
     if !whisper_path.exists() || !model_path.exists() {
         return CheckItem {
@@ -201,6 +201,27 @@ async fn check_backend() -> CheckItem {
         }
         .into(),
     }
+}
+
+fn resolve_whisper_runtime_path() -> std::path::PathBuf {
+    let cuda_path = resolve_resource_path("cuda_dlls/whisper-cli-cuda.exe");
+    if has_nvidia_gpu() && cuda_path.exists() {
+        return cuda_path;
+    }
+    resolve_resource_path("whisper-cli.exe")
+}
+
+fn has_nvidia_gpu() -> bool {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.arg("-L");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.output()
+        .map(|o| o.status.success() && !o.stdout.is_empty())
+        .unwrap_or(false)
 }
 
 fn check_default_model_file() -> CheckItem {

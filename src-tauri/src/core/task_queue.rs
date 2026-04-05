@@ -211,7 +211,7 @@ async fn process_task(
     };
 
     let ffmpeg_path = resolve_resource_path("ffmpeg.exe");
-    let whisper_path = resolve_resource_path("whisper-cli.exe");
+    let (whisper_path, whisper_runtime) = resolve_whisper_runtime_path();
     let (model_name, detect_violations) = parse_task_mode(&task_detail.model);
     let model_path = match ensure_model(model_name).await {
         Ok(path) => path,
@@ -226,13 +226,29 @@ async fn process_task(
         return;
     }
     if !whisper_path.exists() {
-        mark_failed(&app, &db, &task.task_id, "WHISPER_NOT_FOUND", "whisper-cli.exe not found").await;
+        mark_failed(
+            &app,
+            &db,
+            &task.task_id,
+            "WHISPER_NOT_FOUND",
+            &format!("whisper runtime not found: {}", whisper_path.display()),
+        )
+        .await;
         return;
     }
     let queue_wait_ms = compute_queue_wait_ms(&task_detail.created_at);
     let (backend, backend_source, backend_probe_ms) =
         resolve_backend_with_cache(&db, model_name, &whisper_path, &model_path).await;
     let backend_text = backend_to_text(backend);
+    if let Ok(conn) = db.conn.lock() {
+        let _ = insert_task_log(
+            &conn,
+            &task.task_id,
+            "runtime",
+            "info",
+            &format!("whisper_runtime={} path={}", whisper_runtime, whisper_path.display()),
+        );
+    }
 
     for attempt in 0..=MAX_AUTO_RETRY {
         let run_res = run_single_attempt(
@@ -719,6 +735,14 @@ fn local_temp_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
     base.join("violation-detector").join("temp")
+}
+
+fn resolve_whisper_runtime_path() -> (PathBuf, &'static str) {
+    let cuda_path = resolve_resource_path("cuda_dlls/whisper-cli-cuda.exe");
+    if has_nvidia_gpu() && cuda_path.exists() {
+        return (cuda_path, "cuda-bundle");
+    }
+    (resolve_resource_path("whisper-cli.exe"), "cpu-default")
 }
 
 fn build_segment_plan(duration_ms: i64, optim: &RuntimeOptimizationConfig) -> Vec<(i64, i64)> {

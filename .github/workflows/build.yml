@@ -96,8 +96,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path "src-tauri\resources\cuda_dlls" | Out-Null
           Set-Content -Path "src-tauri\resources\cuda_dlls\placeholder.txt" -Value "placeholder for tauri bundle"
-          Write-Host "Downloading whisper-cpp CUDA release..."
-          $url = "https://github.com/ggerganov/whisper.cpp/releases/download/v1.8.4/whisper-cublas-12.4.0-bin-x64.zip"
+          Write-Host "Downloading whisper-cpp CPU release..."
+          $url = "https://github.com/ggerganov/whisper.cpp/releases/download/v1.8.4/whisper-bin-x64.zip"
           Invoke-WebRequest -Uri $url -OutFile whisper.zip -UseBasicParsing
           Expand-Archive -Path whisper.zip -DestinationPath whisper_extracted -Force
           Get-ChildItem -Recurse whisper_extracted | Select-Object FullName, Length
@@ -121,6 +121,23 @@ jobs:
             }
           } else {
             Write-Error "whisper-cli.exe not found in release package"
+          }
+
+      - name: Download whisper CUDA runtime bundle
+        shell: pwsh
+        run: |
+          Write-Host "Downloading whisper-cpp CUDA runtime bundle..."
+          $url = "https://github.com/ggerganov/whisper.cpp/releases/download/v1.8.4/whisper-cublas-12.4.0-bin-x64.zip"
+          Invoke-WebRequest -Uri $url -OutFile whisper_cuda.zip -UseBasicParsing
+          Expand-Archive -Path whisper_cuda.zip -DestinationPath whisper_cuda_extracted -Force
+          $cudaCli = Get-ChildItem -Recurse -Filter "whisper-cli.exe" whisper_cuda_extracted | Select-Object -First 1
+          if (-not $cudaCli) {
+            Write-Error "CUDA whisper-cli.exe not found in package"
+          }
+          Copy-Item $cudaCli.FullName -Destination "src-tauri\resources\cuda_dlls\whisper-cli-cuda.exe"
+          Get-ChildItem -Recurse -Filter "*.dll" whisper_cuda_extracted | ForEach-Object {
+            Copy-Item $_.FullName -Destination "src-tauri\resources\cuda_dlls\$($_.Name)"
+            Write-Host "Copied CUDA dll: $($_.Name)"
           }
 
       # ── 8. 准备模型目录（可选是否内置模型）────────────────────────
@@ -161,12 +178,13 @@ jobs:
           $required = @(
             "src-tauri\resources\ffmpeg.exe",
             "src-tauri\resources\whisper-cli.exe",
-            "src-tauri\resources\ggml-cuda.dll",
-            "src-tauri\resources\cudart64_12.dll",
             "src-tauri\resources\model_sha256.json",
             "src-tauri\resources\t2s_table.txt",
             "src-tauri\resources\violation_words_default.json",
-            "src-tauri\resources\cuda_dlls\placeholder.txt"
+            "src-tauri\resources\cuda_dlls\placeholder.txt",
+            "src-tauri\resources\cuda_dlls\whisper-cli-cuda.exe",
+            "src-tauri\resources\cuda_dlls\ggml-cuda.dll",
+            "src-tauri\resources\cuda_dlls\cudart64_12.dll"
           )
           if ("$env:BUNDLE_MODEL" -eq "true") {
             $required += "src-tauri\resources\models\ggml-small.bin"
