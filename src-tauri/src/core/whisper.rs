@@ -26,6 +26,12 @@ pub struct WhisperOutput {
     pub transcription: Vec<Segment>,
 }
 
+#[derive(Debug, Clone)]
+pub struct TranscribeResult {
+    pub segments: Vec<Segment>,
+    pub backend: Backend,
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct Segment {
     pub offsets: Offsets,
@@ -48,8 +54,9 @@ pub async fn transcribe(
     model_path: &Path,
     audio_wav: &Path,
     output_base: &Path,
+    backend_hint: Option<Backend>,
     cancel_token: Option<&CancellationToken>,
-) -> Result<Vec<Segment>> {
+) -> Result<TranscribeResult> {
     if cancel_token.is_some_and(|t| t.is_cancelled()) {
         bail!("TASK_CANCELED");
     }
@@ -70,7 +77,19 @@ pub async fn transcribe(
         "4",
         "--beam-size",
         "5",
-    ])
+    ]);
+    if let Some(backend) = backend_hint {
+        match backend {
+            Backend::Vulkan => {
+                cmd.arg("--vulkan");
+            }
+            Backend::Cpu => {
+                cmd.arg("--no-gpu");
+            }
+            Backend::Cuda => {}
+        }
+    }
+    cmd
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
     hide_console_window(&mut cmd);
@@ -166,73 +185,33 @@ pub async fn transcribe(
         .map_err(|e| anyhow!("WHISPER_OUTPUT_READ_FAILED: {} ; path={}", e, chosen_json.display()))?;
     let result: WhisperOutput =
         serde_json::from_str(&content).map_err(|e| anyhow!("WHISPER_PARSE_ERROR: {}", e))?;
+    let backend = detect_backend_from_logs(&stdout_text, &stderr_text).unwrap_or(Backend::Cpu);
 
-    Ok(result.transcription)
+    Ok(TranscribeResult {
+        segments: result.transcription,
+        backend,
+    })
 }
 
 pub async fn detect_backend(whisper_path: &Path, model_path: &Path) -> Backend {
-    let test_wav = match generate_silent_wav(3) {
+    let test_wav = match generate_silent_wav(2) {
         Ok(v) => v,
         Err(_) => return Backend::Cpu,
     };
     let output_base = std::env::temp_dir().join(format!("whisper_probe_{}", Uuid::new_v4()));
-    for backend in [Backend::Cuda, Backend::Vulkan, Backend::Cpu] {
-        if try_whisper(whisper_path, model_path, &test_wav, &output_base, backend)
-            .await
-            .is_ok()
-        {
-            let _ = cleanup_probe_files(&test_wav, &output_base);
-            return backend;
-        }
-    }
+    let backend = transcribe(
+        whisper_path,
+        model_path,
+        &test_wav,
+        &output_base,
+        Some(Backend::Cuda),
+        None,
+    )
+    .await
+    .map(|r| r.backend)
+    .unwrap_or(Backend::Cpu);
     let _ = cleanup_probe_files(&test_wav, &output_base);
-    Backend::Cpu
-}
-
-async fn try_whisper(
-    whisper_path: &Path,
-    model_path: &Path,
-    test_wav: &Path,
-    output_base: &Path,
-    backend: Backend,
-) -> Result<()> {
-    let mut args = vec![
-        "-m".to_string(),
-        model_path.to_string_lossy().to_string(),
-        "-f".to_string(),
-        test_wav.to_string_lossy().to_string(),
-        "-of".to_string(),
-        output_base.to_string_lossy().to_string(),
-        "-oj".to_string(),
-        "-ojf".to_string(),
-        "--language".to_string(),
-        "zh".to_string(),
-        "--threads".to_string(),
-        "2".to_string(),
-    ];
-    match backend {
-        Backend::Cuda => {
-            args.push("--gpu-layers".into());
-            args.push("99".into());
-        }
-        Backend::Vulkan => args.push("--vulkan".into()),
-        Backend::Cpu => {}
-    }
-
-    let mut cmd = Command::new(whisper_path);
-    cmd.args(args).stdout(Stdio::null()).stderr(Stdio::null());
-    hide_console_window(&mut cmd);
-    let mut child = cmd.spawn()?;
-
-    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
-        .await
-        .map_err(|_| anyhow!("backend probe timeout"))??;
-
-    if status.success() {
-        Ok(())
-    } else {
-        bail!("backend probe failed")
-    }
+    backend
 }
 
 fn generate_silent_wav(duration_sec: u32) -> Result<PathBuf> {
@@ -296,6 +275,28 @@ fn parse_output_json_path(stdout_text: &str) -> Option<String> {
                 }
             }
         }
+    }
+    None
+}
+
+fn detect_backend_from_logs(stdout_text: &str, stderr_text: &str) -> Option<Backend> {
+    let mut all = String::with_capacity(stdout_text.len() + stderr_text.len() + 2);
+    all.push_str(stdout_text);
+    all.push('\n');
+    all.push_str(stderr_text);
+    let lower = all.to_lowercase();
+
+    if lower.contains("using cuda")
+        || lower.contains("cuda0 total size")
+        || lower.contains("found gpu device")
+    {
+        return Some(Backend::Cuda);
+    }
+    if lower.contains("vulkan") {
+        return Some(Backend::Vulkan);
+    }
+    if lower.contains("no gpu found") || lower.contains("cpu total size") || lower.contains("cpu : sse3") {
+        return Some(Backend::Cpu);
     }
     None
 }

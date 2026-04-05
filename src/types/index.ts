@@ -41,6 +41,15 @@ export interface TaskPerfMetric {
   createdAt: string;
 }
 
+export interface SharedUpdateInfo {
+  hasUpdate: boolean;
+  currentVersion: string;
+  targetVersion?: string;
+  installerPath?: string;
+  notes?: string;
+  manifestPath: string;
+}
+
 export interface CheckItem {
   name: string;
   status: "ok" | "warn" | "fail";

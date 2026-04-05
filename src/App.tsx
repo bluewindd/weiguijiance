@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { DragDropEvent } from "@tauri-apps/api/webview";
-import type { CheckItem, Task, TaskPage, TaskPerfMetric, TaskStatus } from "./types";
+import type { CheckItem, SharedUpdateInfo, Task, TaskPage, TaskPerfMetric, TaskStatus } from "./types";
 import "./App.css";
 
 type LocalFile = {
@@ -292,6 +292,22 @@ export default function App() {
         }
       }
 
+      try {
+        const update = await invoke<SharedUpdateInfo>("check_shared_update");
+        if (update.hasUpdate && update.installerPath) {
+          const ok = window.confirm(
+            `检测到新版本 ${update.targetVersion}（当前 ${update.currentVersion}）。\n是否现在安装更新？\n${update.notes ? `\n更新说明：${update.notes}` : ""}`,
+          );
+          if (ok) {
+            await invoke("install_shared_update", { installerPath: update.installerPath });
+            showInfo("正在安装更新，程序即将自动退出");
+            return;
+          }
+        }
+      } catch {
+        // 共享目录不可用时忽略
+      }
+
       await refreshTasks();
       await refreshPerfMetrics();
       filtersReadyRef.current = true;
@@ -549,7 +565,7 @@ export default function App() {
     <main className="app">
       <header className="topbar">
         <div className="title-wrap">
-          <h1>违规词检测</h1>
+          <h1>元盟商贸 · 违规词检测</h1>
           <span className={`backend backend-${backendStatus}`}>{backendText}</span>
         </div>
         <button className="ghost-btn" type="button">

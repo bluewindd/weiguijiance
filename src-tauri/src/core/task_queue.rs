@@ -368,6 +368,7 @@ async fn run_single_attempt(
     let mut extract_audio_ms = 0i64;
     let mut asr_ms = 0i64;
     let mut segments = Vec::new();
+    let mut asr_backend = backend_from_text(backend);
 
     if use_segmented_asr {
         set_running_phase(app, db, task_id, "segment_extract_asr", 12, "segment asr start");
@@ -404,11 +405,12 @@ async fn run_single_attempt(
 
             let asr_start = Instant::now();
             let _permit = whisper_sem.acquire().await?;
-            let mut part_segments = whisper::transcribe(
+            let transcribe_res = whisper::transcribe(
                 whisper_path,
                 model_path,
                 &wav_path,
                 &output_base,
+                Some(whisper::Backend::Cuda),
                 Some(&cancel_token),
             )
             .await
@@ -423,8 +425,10 @@ async fn run_single_attempt(
                 )
             })?;
             asr_ms += asr_start.elapsed().as_millis() as i64;
+            asr_backend = transcribe_res.backend;
             drop(_permit);
 
+            let mut part_segments = transcribe_res.segments;
             for seg in &mut part_segments {
                 seg.offsets.from += *start_ms;
                 seg.offsets.to += *start_ms;
@@ -469,11 +473,12 @@ async fn run_single_attempt(
         set_running_phase(app, db, task_id, "asr", 45, "asr start");
         let stage_start = Instant::now();
         let _permit = whisper_sem.acquire().await?;
-        segments = whisper::transcribe(
+        let transcribe_res = whisper::transcribe(
             whisper_path,
             model_path,
             &wav_path,
             &output_base,
+            Some(whisper::Backend::Cuda),
             Some(&cancel_token),
         )
         .await
@@ -488,9 +493,23 @@ async fn run_single_attempt(
             )
         })?;
         asr_ms = stage_start.elapsed().as_millis() as i64;
+        asr_backend = transcribe_res.backend;
+        segments = transcribe_res.segments;
 
         let _ = std::fs::remove_file(&wav_path);
         let _ = std::fs::remove_file(output_base.with_extension("json"));
+    }
+
+    if matches!(asr_backend, whisper::Backend::Cpu) && has_nvidia_gpu() {
+        if let Ok(conn) = db.conn.lock() {
+            let _ = insert_task_log(
+                &conn,
+                task_id,
+                "asr",
+                "warn",
+                "NVIDIA GPU detected but whisper backend fell back to CPU",
+            );
+        }
     }
 
     let (hits, word_lib_version, word_lib_snapshot) = if detect_violations {
@@ -561,13 +580,19 @@ async fn run_single_attempt(
                 sha256,
             )?;
         }
-        mark_task_success(&conn, task_id, hits.len() as i64, backend, &word_lib_version)?;
+        let asr_backend_text = backend_to_text(asr_backend);
+        mark_task_success(&conn, task_id, hits.len() as i64, asr_backend_text, &word_lib_version)?;
         insert_task_log(
             &conn,
             task_id,
             "done",
             "info",
-            &format!("model={} mode={} succeeded", model, if detect_violations { "detect" } else { "transcribe" }),
+            &format!(
+                "model={} mode={} backend={} succeeded",
+                model,
+                if detect_violations { "detect" } else { "transcribe" },
+                asr_backend_text
+            ),
         )?;
         let stage_elapsed = stage_start.elapsed().as_millis() as i64;
 
@@ -577,7 +602,7 @@ async fn run_single_attempt(
                 task_id: task_id.to_string(),
                 model: model.to_string(),
                 mode: if detect_violations { "detect".into() } else { "transcribe".into() },
-                backend: backend.to_string(),
+                backend: asr_backend_text.to_string(),
                 backend_source: backend_source.to_string(),
                 queue_wait_ms,
                 backend_probe_ms,
@@ -785,6 +810,10 @@ async fn resolve_backend_with_cache(
     whisper_path: &Path,
     model_path: &Path,
 ) -> (whisper::Backend, String, i64) {
+    if has_nvidia_gpu() {
+        return (whisper::Backend::Cuda, "nvidia-hint".into(), 0);
+    }
+
     let cache_key = format!(
         "{}|{}|{}",
         model_name,
@@ -816,6 +845,19 @@ async fn resolve_backend_with_cache(
     }
 
     (backend, "probe".into(), probe_ms)
+}
+
+fn has_nvidia_gpu() -> bool {
+    let mut cmd = std::process::Command::new("nvidia-smi");
+    cmd.arg("-L");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.output()
+        .map(|o| o.status.success() && !o.stdout.is_empty())
+        .unwrap_or(false)
 }
 
 fn map_error_code(msg: &str) -> (String, String) {

@@ -39,6 +39,8 @@ pub fn run() {
             commands::detect::get_perf_metrics,
             commands::detect::refresh_word_library,
             commands::system_check::run_system_check,
+            commands::update::check_shared_update,
+            commands::update::install_shared_update,
             commands::export::pick_export_dir,
             commands::export::export_excel
         ])

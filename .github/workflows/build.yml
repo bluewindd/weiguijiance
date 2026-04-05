@@ -96,8 +96,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path "src-tauri\resources\cuda_dlls" | Out-Null
           Set-Content -Path "src-tauri\resources\cuda_dlls\placeholder.txt" -Value "placeholder for tauri bundle"
-          Write-Host "Downloading whisper-cpp release..."
-          $url = "https://github.com/ggerganov/whisper.cpp/releases/download/v1.8.4/whisper-bin-x64.zip"
+          Write-Host "Downloading whisper-cpp CUDA release..."
+          $url = "https://github.com/ggerganov/whisper.cpp/releases/download/v1.8.4/whisper-cublas-12.4.0-bin-x64.zip"
           Invoke-WebRequest -Uri $url -OutFile whisper.zip -UseBasicParsing
           Expand-Archive -Path whisper.zip -DestinationPath whisper_extracted -Force
           Get-ChildItem -Recurse whisper_extracted | Select-Object FullName, Length
@@ -161,6 +161,8 @@ jobs:
           $required = @(
             "src-tauri\resources\ffmpeg.exe",
             "src-tauri\resources\whisper-cli.exe",
+            "src-tauri\resources\ggml-cuda.dll",
+            "src-tauri\resources\cudart64_12.dll",
             "src-tauri\resources\model_sha256.json",
             "src-tauri\resources\t2s_table.txt",
             "src-tauri\resources\violation_words_default.json",
