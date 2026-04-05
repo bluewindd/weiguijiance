@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { DragDropEvent } from "@tauri-apps/api/webview";
-import type { CheckItem, Task, TaskStatus } from "./types";
+import type { CheckItem, Task, TaskPage, TaskPerfMetric, TaskStatus } from "./types";
 import "./App.css";
 
 type LocalFile = {
@@ -94,6 +94,11 @@ function mergeTask(base: Task | undefined, patch: Partial<Task>): Task {
 export default function App() {
   const [files, setFiles] = useState<LocalFile[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [totalTasks, setTotalTasks] = useState(0);
+  const [statusFilter, setStatusFilter] = useState<"all" | TaskStatus>("all");
+  const [keyword, setKeyword] = useState("");
+  const [includeArchived, setIncludeArchived] = useState(false);
+  const [perfMetrics, setPerfMetrics] = useState<TaskPerfMetric[]>([]);
   const [model, setModel] = useState<"small" | "large-v3-turbo">("small");
   const [taskMode, setTaskMode] = useState<"detect" | "transcribe">("detect");
   const [dragOver, setDragOver] = useState(false);
@@ -106,7 +111,6 @@ export default function App() {
   const [backendStatus, setBackendStatus] = useState<"ok" | "warn" | "fail">("warn");
   const [checkItems, setCheckItems] = useState<CheckItem[]>([]);
   const [checksExpanded, setChecksExpanded] = useState(false);
-  const [hiddenTaskIds, setHiddenTaskIds] = useState<Set<string>>(new Set());
   const [expandedViolations, setExpandedViolations] = useState<Record<string, boolean>>({});
   const [violationMap, setViolationMap] = useState<Record<string, Violation[]>>({});
   const [loadingViolationTaskIds, setLoadingViolationTaskIds] = useState<Set<string>>(new Set());
@@ -116,6 +120,14 @@ export default function App() {
 
   const errorTimerRef = useRef<number | null>(null);
   const infoTimerRef = useRef<number | null>(null);
+  const statusFilterRef = useRef(statusFilter);
+  const keywordRef = useRef(keyword);
+  const includeArchivedRef = useRef(includeArchived);
+  const filtersReadyRef = useRef(false);
+  const refreshDebounceRef = useRef<number | null>(null);
+  const tasksRequestIdRef = useRef(0);
+  const perfRequestIdRef = useRef(0);
+  const hasActiveTaskRef = useRef(false);
 
   const showError = (msg: string) => {
     if (errorTimerRef.current) window.clearTimeout(errorTimerRef.current);
@@ -172,27 +184,68 @@ export default function App() {
   };
 
   const refreshTasks = async () => {
+    const requestId = ++tasksRequestIdRef.current;
     try {
-      const rows = await invoke<Task[]>("get_tasks", { limit: 200, offset: 0 });
-      setTasks((prev) => {
-        const map = new Map(prev.map((t) => [t.id, t]));
-        for (const r of rows) {
-          const base = map.get(r.id);
-          map.set(
-            r.id,
-            mergeTask(base, {
-              ...r,
-              progress: r.status === "running" ? base?.progress ?? 0 : undefined,
-              phase: r.status === "running" ? r.phase ?? base?.phase : r.phase,
-            }),
-          );
-        }
-        return Array.from(map.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      const status = statusFilterRef.current;
+      const page = await invoke<TaskPage>("get_tasks", {
+        limit: 300,
+        offset: 0,
+        statuses: status === "all" ? undefined : [status],
+        keyword: keywordRef.current.trim() || undefined,
+        includeArchived: includeArchivedRef.current,
       });
+      if (requestId !== tasksRequestIdRef.current) return;
+      setTasks(
+        page.rows.map((row) =>
+          mergeTask(undefined, {
+            ...row,
+            progress: row.status === "running" ? row.progress ?? 0 : undefined,
+          }),
+        ),
+      );
+      setTotalTasks(page.total);
     } catch (e) {
       showError(String(e));
     }
   };
+
+  const refreshPerfMetrics = async () => {
+    const requestId = ++perfRequestIdRef.current;
+    try {
+      const rows = await invoke<TaskPerfMetric[]>("get_perf_metrics", { limit: 20 });
+      if (requestId !== perfRequestIdRef.current) return;
+      setPerfMetrics(rows);
+    } catch {
+      // 性能看板失败不阻塞主流程
+    }
+  };
+
+  const scheduleRefreshTasks = (delayMs = 500) => {
+    if (refreshDebounceRef.current) window.clearTimeout(refreshDebounceRef.current);
+    refreshDebounceRef.current = window.setTimeout(() => {
+      void refreshTasks();
+      refreshDebounceRef.current = null;
+    }, delayMs);
+  };
+
+  useEffect(() => {
+    statusFilterRef.current = statusFilter;
+    if (!filtersReadyRef.current) return;
+    void refreshTasks();
+  }, [statusFilter]);
+
+  useEffect(() => {
+    includeArchivedRef.current = includeArchived;
+    if (!filtersReadyRef.current) return;
+    void refreshTasks();
+  }, [includeArchived]);
+
+  useEffect(() => {
+    keywordRef.current = keyword;
+    if (!filtersReadyRef.current) return;
+    const timer = window.setTimeout(() => void refreshTasks(), 250);
+    return () => window.clearTimeout(timer);
+  }, [keyword]);
 
   useEffect(() => {
     let disposed = false;
@@ -228,25 +281,28 @@ export default function App() {
       }
 
       await refreshTasks();
+      await refreshPerfMetrics();
+      filtersReadyRef.current = true;
 
       unlistenStatus = await listen<TaskStatusEvent>("task_status", (event) => {
         const p = event.payload;
-        setTasks((prev) => {
-          const map = new Map(prev.map((t) => [t.id, t]));
-          const old = map.get(p.taskId);
-          map.set(
-            p.taskId,
-            mergeTask(old, {
-              id: p.taskId,
-              status: p.status,
-              phase: p.phase,
-              errorCode: p.errorCode,
-              errorMsg: p.errorMsg,
-              progress: p.status === "running" ? old?.progress ?? 0 : undefined,
-            }),
-          );
-          return Array.from(map.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-        });
+        setTasks((prev) =>
+          prev.map((t) =>
+            t.id === p.taskId
+              ? mergeTask(t, {
+                  status: p.status,
+                  phase: p.phase,
+                  errorCode: p.errorCode,
+                  errorMsg: p.errorMsg,
+                  progress: p.status === "running" ? t.progress ?? 0 : undefined,
+                })
+              : t,
+          ),
+        );
+        scheduleRefreshTasks(450);
+        if (p.status === "succeeded" || p.status === "failed") {
+          void refreshPerfMetrics();
+        }
       });
 
       unlistenProgress = await listen<TaskProgressEvent>("task_progress", (event) => {
@@ -284,7 +340,12 @@ export default function App() {
         }
       });
 
-      timer = window.setInterval(() => void refreshTasks(), 5000);
+      timer = window.setInterval(() => {
+        scheduleRefreshTasks(0);
+        if (hasActiveTaskRef.current) {
+          void refreshPerfMetrics();
+        }
+      }, 5000);
     })();
 
     return () => {
@@ -293,15 +354,17 @@ export default function App() {
       if (unlistenStatus) unlistenStatus();
       if (unlistenProgress) unlistenProgress();
       if (unlistenDragDrop) unlistenDragDrop();
+      if (refreshDebounceRef.current) window.clearTimeout(refreshDebounceRef.current);
       if (errorTimerRef.current) window.clearTimeout(errorTimerRef.current);
       if (infoTimerRef.current) window.clearTimeout(infoTimerRef.current);
     };
   }, []);
 
-  const visibleTasks = useMemo(
-    () => tasks.filter((t) => !hiddenTaskIds.has(t.id)),
-    [tasks, hiddenTaskIds],
-  );
+  const visibleTasks = useMemo(() => tasks, [tasks]);
+
+  useEffect(() => {
+    hasActiveTaskRef.current = tasks.some((t) => t.status === "queued" || t.status === "running");
+  }, [tasks]);
 
   const counts = useMemo(
     () => ({
@@ -369,6 +432,53 @@ export default function App() {
     }
   };
 
+  const archiveOneTask = async (taskId: string) => {
+    try {
+      const res = await invoke<{ affected: number }>("archive_tasks", { taskIds: [taskId] });
+      if (res.affected > 0) showInfo("任务已清理到历史");
+      await refreshTasks();
+    } catch (e) {
+      showError(String(e));
+    }
+  };
+
+  const handleArchiveCompleted = async () => {
+    try {
+      const res = await invoke<{ affected: number }>("archive_completed_tasks", {});
+      showInfo(`已清理 ${res.affected} 条终态任务`);
+      await refreshTasks();
+    } catch (e) {
+      showError(String(e));
+    }
+  };
+
+  const handleArchiveVisibleTerminal = async () => {
+    const ids = visibleTasks
+      .filter((t) => t.status === "succeeded" || t.status === "failed" || t.status === "canceled")
+      .map((t) => t.id);
+    if (ids.length === 0) {
+      showInfo("当前筛选结果中没有可清理任务");
+      return;
+    }
+    try {
+      const res = await invoke<{ affected: number }>("archive_tasks", { taskIds: ids, reason: "manual-filtered" });
+      showInfo(`已清理 ${res.affected} 条任务`);
+      await refreshTasks();
+    } catch (e) {
+      showError(String(e));
+    }
+  };
+
+  const handleRestoreArchived = async () => {
+    try {
+      const res = await invoke<{ affected: number }>("restore_archived_tasks");
+      showInfo(`已恢复 ${res.affected} 条历史任务`);
+      await refreshTasks();
+    } catch (e) {
+      showError(String(e));
+    }
+  };
+
   const toggleViolations = async (task: Task) => {
     if (task.violationCnt <= 0) return;
     const open = !expandedViolations[task.id];
@@ -408,15 +518,20 @@ export default function App() {
     }
   };
 
-  const removeLocalTask = (taskId: string) => {
-    setHiddenTaskIds((prev) => {
-      const next = new Set(prev);
-      next.add(taskId);
-      return next;
-    });
-  };
-
   const failCount = checkItems.filter((c) => c.status === "fail").length;
+  const perfSummary = useMemo(() => {
+    if (perfMetrics.length === 0) return null;
+    const avg = (arr: number[]) => Math.round(arr.reduce((a, b) => a + b, 0) / arr.length);
+    const avgTotal = avg(perfMetrics.map((m) => m.totalMs));
+    const avgAsr = avg(perfMetrics.map((m) => m.asrMs));
+    const avgRtf = (() => {
+      const ratios = perfMetrics
+        .filter((m) => m.audioMs > 0)
+        .map((m) => Number((m.asrMs / m.audioMs).toFixed(2)));
+      return ratios.length ? (ratios.reduce((a, b) => a + b, 0) / ratios.length).toFixed(2) : "-";
+    })();
+    return { avgTotal, avgAsr, avgRtf };
+  }, [perfMetrics]);
 
   return (
     <main className="app">
@@ -471,8 +586,8 @@ export default function App() {
             选择文件
           </button>
           <select value={model} onChange={(e) => setModel(e.target.value as "small" | "large-v3-turbo")}>
-            <option value="small">small</option>
-            <option value="large-v3-turbo">large-v3-turbo</option>
+            <option value="small">small（推荐·速度优先）</option>
+            <option value="large-v3-turbo">large-v3-turbo（高精度·较慢）</option>
           </select>
           <select value={taskMode} onChange={(e) => setTaskMode(e.target.value as "detect" | "transcribe")}>
             <option value="detect">违规检测</option>
@@ -499,16 +614,51 @@ export default function App() {
 
       <section className="task-panel">
         <div className="panel-head">
-          <h2>任务列表</h2>
-          <button
-            type="button"
-            onClick={() => {
-              setHiddenTaskIds(new Set());
-              void refreshTasks();
-            }}
+          <h2>任务列表（{visibleTasks.length}/{totalTasks}）</h2>
+          <div className="panel-actions">
+            <button type="button" onClick={() => void refreshTasks()}>
+              刷新
+            </button>
+            <button type="button" onClick={() => void handleArchiveCompleted()}>
+              清理已完成
+            </button>
+            <button type="button" onClick={() => void handleArchiveVisibleTerminal()}>
+              清理当前筛选
+            </button>
+            {includeArchived && (
+              <button type="button" onClick={() => void handleRestoreArchived()}>
+                恢复历史
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="task-filters">
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as "all" | TaskStatus)}
           >
-            刷新
-          </button>
+            <option value="all">全部状态</option>
+            <option value="queued">队列中</option>
+            <option value="running">进行中</option>
+            <option value="succeeded">已完成</option>
+            <option value="failed">失败</option>
+            <option value="canceled">已取消</option>
+          </select>
+          <input
+            className="task-search"
+            value={keyword}
+            placeholder="按文件名搜索"
+            onChange={(e) => setKeyword(e.target.value)}
+          />
+          <label className="archived-switch">
+            <input
+              type="checkbox"
+              checked={includeArchived}
+              onChange={(e) => setIncludeArchived(e.target.checked)}
+            />
+            显示历史（已清理）
+          </label>
         </div>
 
         <div className={`task-list ${visibleTasks.length > 10 ? "task-list-scroll" : ""}`}>
@@ -521,6 +671,7 @@ export default function App() {
               <div className="task-main">
                 <div className="task-name">{task.fileName || task.filePath || task.id}</div>
                 <span className={`badge badge-${task.status}`}>{statusLabel(task.status)}</span>
+                {task.archivedAt && <span className="badge badge-archived">历史</span>}
                 <span className="violation-count">违规词: {task.violationCnt ?? 0}</span>
               </div>
 
@@ -565,7 +716,7 @@ export default function App() {
                 )}
 
                 {(task.status === "failed" || task.status === "succeeded" || task.status === "canceled") && (
-                  <button className="icon-btn" type="button" onClick={() => removeLocalTask(task.id)}>
+                  <button className="icon-btn" type="button" onClick={() => void archiveOneTask(task.id)}>
                     ×
                   </button>
                 )}
@@ -644,6 +795,24 @@ export default function App() {
           ))}
           {visibleTasks.length === 0 && <div className="muted">暂无任务</div>}
         </div>
+      </section>
+
+      <section className="task-panel">
+        <div className="panel-head">
+          <h2>性能看板（最近20条）</h2>
+          <button type="button" onClick={() => void refreshPerfMetrics()}>
+            刷新
+          </button>
+        </div>
+        {perfSummary ? (
+          <div className="perf-summary">
+            <span>平均总耗时: {(perfSummary.avgTotal / 1000).toFixed(1)}s</span>
+            <span>平均ASR耗时: {(perfSummary.avgAsr / 1000).toFixed(1)}s</span>
+            <span>平均RTF(ASR/音频): {perfSummary.avgRtf}</span>
+          </div>
+        ) : (
+          <div className="muted">暂无性能样本</div>
+        )}
       </section>
 
       <footer className="footer-bar">

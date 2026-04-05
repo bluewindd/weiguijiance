@@ -1,9 +1,23 @@
 use anyhow::{anyhow, bail, Result};
+use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use std::{collections::{HashMap, HashSet}, fs, path::Path, path::PathBuf};
 
 pub const SHARED_WORD_LIBRARY_PATH: &str = r"\\Lanfeng\拍摄素材\常用软件\violation_words.json";
+const WORD_LIBRARY_CACHE_TTL_SECS: u64 = 120;
+
+lazy_static! {
+    static ref WORD_LIBRARY_CACHE: Mutex<Option<WordLibraryCacheEntry>> = Mutex::new(None);
+}
+
+#[derive(Debug, Clone)]
+struct WordLibraryCacheEntry {
+    loaded_at: Instant,
+    lib: WordLibrary,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WordLibrary {
@@ -81,6 +95,35 @@ pub async fn load_word_library() -> Result<WordLibrary> {
 
     let default_path = bundled_default_path();
     read_and_validate(&default_path, "default")
+}
+
+pub async fn load_word_library_cached(force_refresh: bool) -> Result<WordLibrary> {
+    if !force_refresh {
+        if let Some(cached) = WORD_LIBRARY_CACHE
+            .lock()
+            .expect("word lib cache lock poisoned")
+            .clone()
+        {
+            if cached.loaded_at.elapsed() < Duration::from_secs(WORD_LIBRARY_CACHE_TTL_SECS) {
+                return Ok(cached.lib);
+            }
+        }
+    }
+
+    let lib = load_word_library().await?;
+    *WORD_LIBRARY_CACHE
+        .lock()
+        .expect("word lib cache lock poisoned") = Some(WordLibraryCacheEntry {
+        loaded_at: Instant::now(),
+        lib: lib.clone(),
+    });
+    Ok(lib)
+}
+
+pub fn invalidate_word_library_cache() {
+    *WORD_LIBRARY_CACHE
+        .lock()
+        .expect("word lib cache lock poisoned") = None;
 }
 
 pub fn local_cache_path() -> Result<PathBuf> {

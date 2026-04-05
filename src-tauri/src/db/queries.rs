@@ -1,6 +1,6 @@
 use anyhow::Result;
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, types::Value, Connection};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -18,6 +18,29 @@ pub struct TaskRow {
     pub retry_count: i64,
     pub created_at: String,
     pub model: Option<String>,
+    pub archived_at: Option<String>,
+    pub archive_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskListQuery {
+    pub statuses: Vec<String>,
+    pub keyword: Option<String>,
+    pub include_archived: bool,
+    pub limit: u32,
+    pub offset: u32,
+}
+
+impl Default for TaskListQuery {
+    fn default() -> Self {
+        Self {
+            statuses: Vec::new(),
+            keyword: None,
+            include_archived: false,
+            limit: 50,
+            offset: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +49,7 @@ pub struct TaskDetail {
     pub file_path: String,
     pub model: String,
     pub status: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -69,6 +93,51 @@ pub struct ViolationInput {
     pub seg_index: i64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskPerfMetricRow {
+    pub id: i64,
+    pub task_id: String,
+    pub model: String,
+    pub mode: String,
+    pub backend: String,
+    pub backend_source: String,
+    pub queue_wait_ms: i64,
+    pub backend_probe_ms: i64,
+    pub word_lib_load_ms: i64,
+    pub extract_audio_ms: i64,
+    pub asr_ms: i64,
+    pub match_ms: i64,
+    pub db_write_ms: i64,
+    pub total_ms: i64,
+    pub audio_ms: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskPerfMetricInput {
+    pub task_id: String,
+    pub model: String,
+    pub mode: String,
+    pub backend: String,
+    pub backend_source: String,
+    pub queue_wait_ms: i64,
+    pub backend_probe_ms: i64,
+    pub word_lib_load_ms: i64,
+    pub extract_audio_ms: i64,
+    pub asr_ms: i64,
+    pub match_ms: i64,
+    pub db_write_ms: i64,
+    pub total_ms: i64,
+    pub audio_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BackendProbeCache {
+    pub backend: String,
+    pub probe_ms: i64,
+}
+
 pub fn insert_tasks(conn: &Connection, file_paths: &[String], model: &str) -> Result<Vec<String>> {
     let now = Utc::now().to_rfc3339();
     let mut ids = Vec::with_capacity(file_paths.len());
@@ -90,15 +159,21 @@ pub fn insert_tasks(conn: &Connection, file_paths: &[String], model: &str) -> Re
     Ok(ids)
 }
 
-pub fn list_tasks(conn: &Connection, limit: u32, offset: u32) -> Result<Vec<TaskRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, file_name, file_path, status, phase, error_code, error_msg, violation_cnt, retry_count, created_at, model
+pub fn list_tasks(conn: &Connection, query: &TaskListQuery) -> Result<Vec<TaskRow>> {
+    let mut sql = String::from(
+        "SELECT id, file_name, file_path, status, phase, error_code, error_msg, violation_cnt, retry_count, created_at, model, archived_at, archive_reason
          FROM tasks
-         ORDER BY created_at DESC
-         LIMIT ?1 OFFSET ?2",
-    )?;
+         WHERE 1 = 1",
+    );
+    let mut params = Vec::<Value>::new();
+    append_task_filters(&mut sql, &mut params, query);
+    sql.push_str(" ORDER BY created_at DESC LIMIT ? OFFSET ?");
+    params.push(Value::Integer(query.limit as i64));
+    params.push(Value::Integer(query.offset as i64));
+
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
-        .query_map(params![limit, offset], |r| {
+        .query_map(rusqlite::params_from_iter(params), |r| {
             Ok(TaskRow {
                 id: r.get(0)?,
                 file_name: r.get(1)?,
@@ -111,15 +186,57 @@ pub fn list_tasks(conn: &Connection, limit: u32, offset: u32) -> Result<Vec<Task
                 retry_count: r.get(8)?,
                 created_at: r.get(9)?,
                 model: r.get(10)?,
+                archived_at: r.get(11)?,
+                archive_reason: r.get(12)?,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
+pub fn count_tasks(conn: &Connection, query: &TaskListQuery) -> Result<i64> {
+    let mut sql = String::from("SELECT COUNT(1) FROM tasks WHERE 1 = 1");
+    let mut params = Vec::<Value>::new();
+    append_task_filters(&mut sql, &mut params, query);
+    let count = conn.query_row(&sql, rusqlite::params_from_iter(params), |r| r.get(0))?;
+    Ok(count)
+}
+
+fn append_task_filters(sql: &mut String, params: &mut Vec<Value>, query: &TaskListQuery) {
+    if !query.include_archived {
+        sql.push_str(" AND archived_at IS NULL");
+    }
+
+    let statuses = sanitize_statuses(&query.statuses);
+    if !statuses.is_empty() {
+        sql.push_str(" AND status IN (");
+        sql.push_str(&std::iter::repeat("?").take(statuses.len()).collect::<Vec<_>>().join(","));
+        sql.push(')');
+        for status in statuses {
+            params.push(Value::Text(status));
+        }
+    }
+
+    let keyword = query.keyword.as_deref().unwrap_or("").trim();
+    if !keyword.is_empty() {
+        let like = format!("%{}%", keyword);
+        sql.push_str(" AND (file_name LIKE ? OR file_path LIKE ?)");
+        params.push(Value::Text(like.clone()));
+        params.push(Value::Text(like));
+    }
+}
+
+fn sanitize_statuses(statuses: &[String]) -> Vec<String> {
+    statuses
+        .iter()
+        .filter(|s| matches!(s.as_str(), "queued" | "running" | "succeeded" | "failed" | "canceled"))
+        .cloned()
+        .collect()
+}
+
 pub fn get_task_detail(conn: &Connection, task_id: &str) -> Result<Option<TaskDetail>> {
     let mut stmt = conn.prepare(
-        "SELECT id, file_path, COALESCE(model, 'small') as model, status
+        "SELECT id, file_path, COALESCE(model, 'small') as model, status, created_at
          FROM tasks WHERE id = ?1 LIMIT 1",
     )?;
     let mut rows = stmt.query(params![task_id])?;
@@ -129,6 +246,7 @@ pub fn get_task_detail(conn: &Connection, task_id: &str) -> Result<Option<TaskDe
             file_path: r.get(1)?,
             model: r.get(2)?,
             status: r.get(3)?,
+            created_at: r.get(4)?,
         }))
     } else {
         Ok(None)
@@ -320,4 +438,177 @@ pub fn reset_task_for_retry(conn: &Connection, task_id: &str) -> Result<Option<T
         params![now, task_id],
     )?;
     Ok(Some(task))
+}
+
+pub fn archive_tasks(conn: &Connection, task_ids: &[String], reason: &str) -> Result<i64> {
+    if task_ids.is_empty() {
+        return Ok(0);
+    }
+    let placeholders = std::iter::repeat("?")
+        .take(task_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "UPDATE tasks
+         SET archived_at = ?, archive_reason = ?, updated_at = ?
+         WHERE archived_at IS NULL
+           AND status IN ('succeeded','failed','canceled')
+           AND id IN ({})",
+        placeholders
+    );
+    let now = Utc::now().to_rfc3339();
+    let mut values: Vec<Value> = Vec::with_capacity(task_ids.len() + 3);
+    values.push(Value::Text(now.clone()));
+    values.push(Value::Text(reason.to_string()));
+    values.push(Value::Text(now));
+    for id in task_ids {
+        values.push(Value::Text(id.clone()));
+    }
+    let affected = conn.execute(&sql, rusqlite::params_from_iter(values))?;
+    Ok(affected as i64)
+}
+
+pub fn restore_all_archived_tasks(conn: &Connection) -> Result<i64> {
+    let now = Utc::now().to_rfc3339();
+    let affected = conn.execute(
+        "UPDATE tasks
+         SET archived_at = NULL, archive_reason = NULL, updated_at = ?
+         WHERE archived_at IS NOT NULL",
+        params![now],
+    )?;
+    Ok(affected as i64)
+}
+
+pub fn archive_all_terminal_tasks(conn: &Connection, reason: &str) -> Result<i64> {
+    let now = Utc::now().to_rfc3339();
+    let affected = conn.execute(
+        "UPDATE tasks
+         SET archived_at = ?1, archive_reason = ?2, updated_at = ?1
+         WHERE archived_at IS NULL
+           AND status IN ('succeeded','failed','canceled')",
+        params![now, reason],
+    )?;
+    Ok(affected as i64)
+}
+
+pub fn archive_terminal_tasks_over_limit(conn: &Connection, keep_count: usize) -> Result<i64> {
+    let mut stmt = conn.prepare(
+        "SELECT id
+         FROM tasks
+         WHERE status IN ('succeeded','failed','canceled') AND archived_at IS NULL
+         ORDER BY created_at DESC
+         LIMIT -1 OFFSET ?1",
+    )?;
+    let ids = stmt
+        .query_map(params![keep_count as i64], |r| r.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    archive_tasks(conn, &ids, "auto-overflow")
+}
+
+pub fn get_backend_probe_cache(
+    conn: &Connection,
+    cache_key: &str,
+    now_rfc3339: &str,
+) -> Result<Option<BackendProbeCache>> {
+    let mut stmt = conn.prepare(
+        "SELECT backend, probe_ms
+         FROM backend_probe_cache
+         WHERE cache_key = ?1 AND expires_at > ?2
+         LIMIT 1",
+    )?;
+    let mut rows = stmt.query(params![cache_key, now_rfc3339])?;
+    if let Some(r) = rows.next()? {
+        Ok(Some(BackendProbeCache {
+            backend: r.get(0)?,
+            probe_ms: r.get(1)?,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn upsert_backend_probe_cache(
+    conn: &Connection,
+    cache_key: &str,
+    backend: &str,
+    probe_ms: i64,
+    expires_at: &str,
+    whisper_version: Option<&str>,
+    model_sha256: Option<&str>,
+) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO backend_probe_cache (cache_key, backend, probe_ms, updated_at, expires_at, whisper_version, model_sha256)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(cache_key) DO UPDATE SET
+           backend = excluded.backend,
+           probe_ms = excluded.probe_ms,
+           updated_at = excluded.updated_at,
+           expires_at = excluded.expires_at,
+           whisper_version = excluded.whisper_version,
+           model_sha256 = excluded.model_sha256",
+        params![cache_key, backend, probe_ms, now, expires_at, whisper_version, model_sha256],
+    )?;
+    Ok(())
+}
+
+pub fn insert_task_perf_metric(conn: &Connection, input: &TaskPerfMetricInput) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO task_perf_metrics (
+            task_id, model, mode, backend, backend_source, queue_wait_ms, backend_probe_ms,
+            word_lib_load_ms, extract_audio_ms, asr_ms, match_ms, db_write_ms, total_ms, audio_ms, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            input.task_id,
+            input.model,
+            input.mode,
+            input.backend,
+            input.backend_source,
+            input.queue_wait_ms,
+            input.backend_probe_ms,
+            input.word_lib_load_ms,
+            input.extract_audio_ms,
+            input.asr_ms,
+            input.match_ms,
+            input.db_write_ms,
+            input.total_ms,
+            input.audio_ms,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn list_task_perf_metrics(conn: &Connection, limit: u32) -> Result<Vec<TaskPerfMetricRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, task_id, model, mode, backend, backend_source,
+                queue_wait_ms, backend_probe_ms, word_lib_load_ms, extract_audio_ms, asr_ms, match_ms, db_write_ms, total_ms, audio_ms, created_at
+         FROM task_perf_metrics
+         ORDER BY created_at DESC
+         LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![limit], |r| {
+            Ok(TaskPerfMetricRow {
+                id: r.get(0)?,
+                task_id: r.get(1)?,
+                model: r.get(2)?,
+                mode: r.get(3)?,
+                backend: r.get(4)?,
+                backend_source: r.get(5)?,
+                queue_wait_ms: r.get(6)?,
+                backend_probe_ms: r.get(7)?,
+                word_lib_load_ms: r.get(8)?,
+                extract_audio_ms: r.get(9)?,
+                asr_ms: r.get(10)?,
+                match_ms: r.get(11)?,
+                db_write_ms: r.get(12)?,
+                total_ms: r.get(13)?,
+                audio_ms: r.get(14)?,
+                created_at: r.get(15)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
 }

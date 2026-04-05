@@ -5,10 +5,21 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:       # 允许手动触发
+    inputs:
+      bundle_model:
+        description: "是否在安装包内置 small 模型"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
 
 jobs:
   build-windows:
     runs-on: windows-latest
+    env:
+      BUNDLE_MODEL: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.bundle_model || 'false' }}
 
     steps:
       # ── 1. 拉取代码 ──────────────────────────────────────────────
@@ -112,11 +123,21 @@ jobs:
             Write-Error "whisper-cli.exe not found in release package"
           }
 
-      # ── 8. 下载 ggml-small 模型 ─────────────────────────────────
-      - name: Download ggml-small model
+      # ── 8. 准备模型目录（可选是否内置模型）────────────────────────
+      - name: Prepare model directory
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "src-tauri\resources\models"
+          New-Item -ItemType Directory -Force -Path "src-tauri\resources\models" | Out-Null
+          if ("$env:BUNDLE_MODEL" -ne "true") {
+            Set-Content -Path "src-tauri\resources\models\placeholder.txt" -Value "model not bundled; runtime will load from local/share"
+            Write-Host "Model bundling disabled. Using placeholder file."
+          }
+
+      # ── 9. 下载 ggml-small 模型（可选）─────────────────────────
+      - name: Download ggml-small model
+        if: env.BUNDLE_MODEL == 'true'
+        shell: pwsh
+        run: |
           $dest = "src-tauri\resources\models\ggml-small.bin"
           if ((Get-Item $dest -ErrorAction SilentlyContinue).Length -gt 100MB) {
             Write-Host "Model already exists, skipping download"
@@ -132,20 +153,26 @@ jobs:
           $json.'ggml-small.bin' = $sha
           $json | ConvertTo-Json | Set-Content "src-tauri\resources\model_sha256.json"
 
-      # ── 9. 确保 DLL 文件已放置（从仓库或跳过）──────────────────
+      # ── 10. 确保 DLL 文件已放置（从仓库或跳过）─────────────────
       - name: Verify resources
         shell: pwsh
         run: |
           Write-Host "=== Resource check ==="
-          @(
+          $required = @(
             "src-tauri\resources\ffmpeg.exe",
             "src-tauri\resources\whisper-cli.exe",
-            "src-tauri\resources\models\ggml-small.bin",
             "src-tauri\resources\model_sha256.json",
             "src-tauri\resources\t2s_table.txt",
             "src-tauri\resources\violation_words_default.json",
             "src-tauri\resources\cuda_dlls\placeholder.txt"
-          ) | ForEach-Object {
+          )
+          if ("$env:BUNDLE_MODEL" -eq "true") {
+            $required += "src-tauri\resources\models\ggml-small.bin"
+          } else {
+            $required += "src-tauri\resources\models\placeholder.txt"
+          }
+
+          $required | ForEach-Object {
             $item = Get-Item $_ -ErrorAction SilentlyContinue
             if ($item) {
               Write-Host "OK [$([math]::Round($item.Length/1MB,1)) MB]: $_"
@@ -159,7 +186,7 @@ jobs:
             Write-Error "MISSING: src-tauri\\resources\\cuda_dlls\\* has no files"
           }
 
-      # ── 10. 构建 Tauri 安装包 ────────────────────────────────────
+      # ── 11. 构建 Tauri 安装包 ───────────────────────────────────
       - name: Build Tauri app
         shell: pwsh
         env:
@@ -169,7 +196,7 @@ jobs:
           $env:RUSTUP_TOOLCHAIN = "1.88.0"
           npm run tauri -- build
 
-      # ── 11. 上传安装包为 Artifact ────────────────────────────────
+      # ── 12. 上传安装包为 Artifact ───────────────────────────────
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:

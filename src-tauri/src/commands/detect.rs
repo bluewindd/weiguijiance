@@ -1,6 +1,8 @@
 use crate::db::queries::{
-    get_task_detail, insert_tasks, list_tasks, list_transcripts, list_violations, reset_task_for_retry,
-    TaskRow, TranscriptRow, ViolationRow,
+    archive_all_terminal_tasks, archive_tasks as archive_tasks_rows, archive_terminal_tasks_over_limit, count_tasks,
+    get_task_detail, insert_tasks, list_task_perf_metrics, list_tasks, list_transcripts, list_violations,
+    reset_task_for_retry, restore_all_archived_tasks, TaskListQuery, TaskPerfMetricRow, TaskRow, TranscriptRow,
+    ViolationRow,
 };
 use crate::db::DbState;
 use crate::core::task_queue::{QueueTask, TaskQueueState};
@@ -11,6 +13,19 @@ pub struct PickedFileInfo {
     pub path: String,
     pub name: String,
     pub size: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskPage {
+    pub rows: Vec<TaskRow>,
+    pub total: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AffectResult {
+    pub affected: i64,
 }
 
 #[tauri::command]
@@ -41,7 +56,9 @@ pub async fn submit_tasks(
             .conn
             .lock()
             .map_err(|e| format!("DB_WRITE_FAILED: {}", e))?;
-        insert_tasks(&conn, &file_paths, &model_for_task).map_err(|e| e.to_string())?
+        let ids = insert_tasks(&conn, &file_paths, &model_for_task).map_err(|e| e.to_string())?;
+        let _ = archive_terminal_tasks_over_limit(&conn, 300);
+        ids
     };
 
     for (task_id, file_path) in task_ids.iter().zip(file_paths.iter()) {
@@ -59,14 +76,24 @@ pub async fn get_tasks(
     db_state: State<'_, DbState>,
     limit: Option<u32>,
     offset: Option<u32>,
-) -> Result<Vec<TaskRow>, String> {
-    let limit = limit.unwrap_or(50);
-    let offset = offset.unwrap_or(0);
+    statuses: Option<Vec<String>>,
+    keyword: Option<String>,
+    include_archived: Option<bool>,
+) -> Result<TaskPage, String> {
+    let query = TaskListQuery {
+        statuses: statuses.unwrap_or_default(),
+        keyword,
+        include_archived: include_archived.unwrap_or(false),
+        limit: limit.unwrap_or(50),
+        offset: offset.unwrap_or(0),
+    };
     let conn = db_state
         .conn
         .lock()
         .map_err(|e| format!("DB_WRITE_FAILED: {}", e))?;
-    list_tasks(&conn, limit, offset).map_err(|e| e.to_string())
+    let rows = list_tasks(&conn, &query).map_err(|e| e.to_string())?;
+    let total = count_tasks(&conn, &query).map_err(|e| e.to_string())?;
+    Ok(TaskPage { rows, total })
 }
 
 fn is_supported_media(path: &str) -> bool {
@@ -158,7 +185,59 @@ pub async fn get_transcripts(
 }
 
 #[tauri::command]
+pub async fn archive_tasks(
+    db_state: State<'_, DbState>,
+    task_ids: Vec<String>,
+    reason: Option<String>,
+) -> Result<AffectResult, String> {
+    let conn = db_state
+        .conn
+        .lock()
+        .map_err(|e| format!("DB_WRITE_FAILED: {}", e))?;
+    let affected =
+        archive_tasks_rows(&conn, &task_ids, reason.as_deref().unwrap_or("manual")).map_err(|e| e.to_string())?;
+    Ok(AffectResult { affected })
+}
+
+#[tauri::command]
+pub async fn archive_completed_tasks(
+    db_state: State<'_, DbState>,
+    reason: Option<String>,
+) -> Result<AffectResult, String> {
+    let conn = db_state
+        .conn
+        .lock()
+        .map_err(|e| format!("DB_WRITE_FAILED: {}", e))?;
+    let affected =
+        archive_all_terminal_tasks(&conn, reason.as_deref().unwrap_or("manual-bulk")).map_err(|e| e.to_string())?;
+    Ok(AffectResult { affected })
+}
+
+#[tauri::command]
+pub async fn restore_archived_tasks(db_state: State<'_, DbState>) -> Result<AffectResult, String> {
+    let conn = db_state
+        .conn
+        .lock()
+        .map_err(|e| format!("DB_WRITE_FAILED: {}", e))?;
+    let affected = restore_all_archived_tasks(&conn).map_err(|e| e.to_string())?;
+    Ok(AffectResult { affected })
+}
+
+#[tauri::command]
+pub async fn get_perf_metrics(
+    db_state: State<'_, DbState>,
+    limit: Option<u32>,
+) -> Result<Vec<TaskPerfMetricRow>, String> {
+    let conn = db_state
+        .conn
+        .lock()
+        .map_err(|e| format!("DB_WRITE_FAILED: {}", e))?;
+    list_task_perf_metrics(&conn, limit.unwrap_or(20)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn refresh_word_library(db_state: State<'_, DbState>) -> Result<serde_json::Value, String> {
+    crate::core::word_library::invalidate_word_library_cache();
     let lib = crate::core::word_library::load_word_library()
         .await
         .map_err(|e| e.to_string())?;

@@ -1,6 +1,11 @@
 use crate::core::t2s::to_simplified;
 use crate::core::whisper::Segment;
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViolationHit {
@@ -10,6 +15,17 @@ pub struct ViolationHit {
     pub start_ms: i64,
     pub end_ms: i64,
     pub seg_index: usize,
+}
+
+#[derive(Clone)]
+struct MatcherCache {
+    words_hash: String,
+    words: Vec<String>,
+    matcher: AhoCorasick,
+}
+
+lazy_static! {
+    static ref MATCHER_CACHE: Mutex<Option<MatcherCache>> = Mutex::new(None);
 }
 
 pub fn extract_context(text: &str, word: &str) -> String {
@@ -28,6 +44,27 @@ pub fn extract_context(text: &str, word: &str) -> String {
 }
 
 pub fn match_violations(segments: &[Segment], words: &[String]) -> Vec<ViolationHit> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+
+    if use_naive_engine() {
+        return match_violations_naive(segments, words);
+    }
+
+    match get_or_build_matcher(words) {
+        Some(cache) => match_violations_aho(segments, &cache),
+        None => match_violations_naive(segments, words),
+    }
+}
+
+fn use_naive_engine() -> bool {
+    std::env::var("VD_MATCH_ENGINE")
+        .map(|v| v.eq_ignore_ascii_case("naive"))
+        .unwrap_or(false)
+}
+
+fn match_violations_naive(segments: &[Segment], words: &[String]) -> Vec<ViolationHit> {
     let mut hits = Vec::new();
     for (idx, seg) in segments.iter().enumerate() {
         let simplified = to_simplified(&seg.text);
@@ -47,6 +84,64 @@ pub fn match_violations(segments: &[Segment], words: &[String]) -> Vec<Violation
     hits
 }
 
+fn match_violations_aho(segments: &[Segment], cache: &MatcherCache) -> Vec<ViolationHit> {
+    let mut hits = Vec::new();
+    for (idx, seg) in segments.iter().enumerate() {
+        let simplified = to_simplified(&seg.text);
+        let mut seen = HashSet::new();
+
+        for m in cache.matcher.find_overlapping_iter(&simplified) {
+            seen.insert(m.pattern().as_usize());
+        }
+
+        let mut matched_idx = seen.into_iter().collect::<Vec<_>>();
+        matched_idx.sort_unstable();
+        for pid in matched_idx {
+            if let Some(word) = cache.words.get(pid) {
+                hits.push(ViolationHit {
+                    word: word.clone(),
+                    context: extract_context(&simplified, word),
+                    start_ms: seg.offsets.from,
+                    end_ms: seg.offsets.to,
+                    seg_index: idx,
+                    category: None,
+                });
+            }
+        }
+    }
+    hits
+}
+
+fn get_or_build_matcher(words: &[String]) -> Option<MatcherCache> {
+    let words_hash = hash_words(words);
+    if let Some(cached) = MATCHER_CACHE.lock().expect("matcher cache lock poisoned").clone() {
+        if cached.words_hash == words_hash {
+            return Some(cached);
+        }
+    }
+
+    let matcher = AhoCorasickBuilder::new()
+        .match_kind(MatchKind::Standard)
+        .build(words)
+        .ok()?;
+    let cache = MatcherCache {
+        words_hash,
+        words: words.to_vec(),
+        matcher,
+    };
+    *MATCHER_CACHE.lock().expect("matcher cache lock poisoned") = Some(cache.clone());
+    Some(cache)
+}
+
+fn hash_words(words: &[String]) -> String {
+    let mut hasher = Sha256::new();
+    for word in words {
+        hasher.update(word.as_bytes());
+        hasher.update([0]);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,7 +154,7 @@ mod tests {
             offsets: Offsets { from: 0, to: 3000 },
         }];
         let words = vec!["最好".to_string()];
-        let hits = match_violations(&segments, &words);
+        let hits = match_violations_naive(&segments, &words);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].word, "最好");
     }
@@ -71,7 +166,7 @@ mod tests {
             offsets: Offsets { from: 0, to: 2000 },
         }];
         let words = vec!["违规词".to_string()];
-        let hits = match_violations(&segments, &words);
+        let hits = match_violations_naive(&segments, &words);
         assert_eq!(hits.len(), 0);
     }
 
@@ -82,7 +177,17 @@ mod tests {
             offsets: Offsets { from: 0, to: 5000 },
         }];
         let words = vec!["最高".to_string(), "第一".to_string(), "独家".to_string()];
-        let hits = match_violations(&segments, &words);
+        let hits = match_violations_aho(
+            &segments,
+            &MatcherCache {
+                words_hash: hash_words(&words),
+                matcher: AhoCorasickBuilder::new()
+                    .match_kind(MatchKind::Standard)
+                    .build(&words)
+                    .expect("build matcher"),
+                words,
+            },
+        );
         assert_eq!(hits.len(), 3);
     }
 }

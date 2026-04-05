@@ -8,20 +8,50 @@ use crate::core::word_matcher;
 use crate::core::resolve_resource_path;
 use crate::db::queries::{
     clear_task_outputs, get_task_detail, increment_retry_count, insert_task_log, insert_transcripts,
-    insert_violations, mark_task_success, update_task_status, upsert_word_library_snapshot, TranscriptInput,
-    ViolationInput,
+    insert_task_perf_metric, insert_violations, mark_task_success, update_task_status, upsert_backend_probe_cache,
+    upsert_word_library_snapshot, get_backend_probe_cache, TaskPerfMetricInput, TranscriptInput, ViolationInput,
 };
 use crate::db::DbState;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, Semaphore};
 use tokio::time::{sleep, Duration};
 use tokio_util::sync::CancellationToken;
 
 const MAX_AUTO_RETRY: usize = 3;
+const BACKEND_CACHE_TTL_HOURS: i64 = 24;
+
+#[derive(Debug, Clone)]
+struct RuntimeOptimizationConfig {
+    enable_segment_asr: bool,
+    segment_trigger_ms: i64,
+    segment_chunk_ms: i64,
+    segment_overlap_ms: i64,
+    ffmpeg_concurrency: usize,
+    whisper_concurrency: usize,
+    max_inflight_tasks: usize,
+}
+
+impl RuntimeOptimizationConfig {
+    fn from_env() -> Self {
+        let enable_throughput = env_bool("VD_ENABLE_THROUGHPUT_OPT", true);
+        let whisper_default = if enable_throughput { 2 } else { 1 };
+        Self {
+            enable_segment_asr: env_bool("VD_ENABLE_SEGMENT_ASR", true),
+            segment_trigger_ms: env_i64("VD_SEGMENT_TRIGGER_MS", 15 * 60 * 1000),
+            segment_chunk_ms: env_i64("VD_SEGMENT_CHUNK_MS", 8 * 60 * 1000),
+            segment_overlap_ms: env_i64("VD_SEGMENT_OVERLAP_MS", 0),
+            ffmpeg_concurrency: env_usize("VD_FFMPEG_CONCURRENCY", 4),
+            whisper_concurrency: env_usize("VD_WHISPER_CONCURRENCY", whisper_default),
+            max_inflight_tasks: env_usize("VD_MAX_INFLIGHT_TASKS", 8),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,14 +147,20 @@ pub fn new_task_queue() -> (TaskQueueState, mpsc::UnboundedReceiver<QueueTask>) 
 }
 
 pub fn start_worker(app: AppHandle, db: DbState, queue: TaskQueueState, mut rx: mpsc::UnboundedReceiver<QueueTask>) {
-    let ffmpeg_sem = Arc::new(Semaphore::new(4));
-    let whisper_sem = Arc::new(Semaphore::new(1));
+    let optim = RuntimeOptimizationConfig::from_env();
+    let ffmpeg_sem = Arc::new(Semaphore::new(optim.ffmpeg_concurrency.max(1)));
+    let whisper_sem = Arc::new(Semaphore::new(optim.whisper_concurrency.max(1)));
+    let inflight_sem = Arc::new(Semaphore::new(optim.max_inflight_tasks.max(1)));
     tauri::async_runtime::spawn(async move {
         while let Some(task) = rx.recv().await {
             if queue.take_canceled_before_start(&task.task_id) {
                 mark_canceled(&app, &db, &task.task_id, "queued").await;
                 continue;
             }
+            let worker_permit = match inflight_sem.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => break,
+            };
             let token = CancellationToken::new();
             queue.register_running(&task.task_id, token.clone());
 
@@ -133,9 +169,11 @@ pub fn start_worker(app: AppHandle, db: DbState, queue: TaskQueueState, mut rx: 
             let queue_cloned = queue.clone();
             let ffmpeg_sem_cloned = ffmpeg_sem.clone();
             let whisper_sem_cloned = whisper_sem.clone();
+            let optim_cloned = optim.clone();
             let task_id = task.task_id.clone();
 
             tauri::async_runtime::spawn(async move {
+                let _permit = worker_permit;
                 process_task(
                     app_cloned.clone(),
                     db_cloned.clone(),
@@ -143,6 +181,7 @@ pub fn start_worker(app: AppHandle, db: DbState, queue: TaskQueueState, mut rx: 
                     token,
                     ffmpeg_sem_cloned,
                     whisper_sem_cloned,
+                    optim_cloned,
                 )
                 .await;
                 queue_cloned.unregister_running(&task_id);
@@ -158,6 +197,7 @@ async fn process_task(
     cancel_token: CancellationToken,
     ffmpeg_sem: Arc<Semaphore>,
     whisper_sem: Arc<Semaphore>,
+    optim: RuntimeOptimizationConfig,
 ) {
     let task_detail = {
         let conn = match db.conn.lock() {
@@ -189,12 +229,10 @@ async fn process_task(
         mark_failed(&app, &db, &task.task_id, "WHISPER_NOT_FOUND", "whisper-cli.exe not found").await;
         return;
     }
-    let backend = whisper::detect_backend(&whisper_path, &model_path).await;
-    let backend_text = match backend {
-        whisper::Backend::Cuda => "cuda",
-        whisper::Backend::Vulkan => "vulkan",
-        whisper::Backend::Cpu => "cpu",
-    };
+    let queue_wait_ms = compute_queue_wait_ms(&task_detail.created_at);
+    let (backend, backend_source, backend_probe_ms) =
+        resolve_backend_with_cache(&db, model_name, &whisper_path, &model_path).await;
+    let backend_text = backend_to_text(backend);
 
     for attempt in 0..=MAX_AUTO_RETRY {
         let run_res = run_single_attempt(
@@ -208,9 +246,13 @@ async fn process_task(
             &whisper_path,
             &model_path,
             backend_text,
+            &backend_source,
+            queue_wait_ms,
+            backend_probe_ms,
             cancel_token.clone(),
             ffmpeg_sem.clone(),
             whisper_sem.clone(),
+            &optim,
         )
         .await;
 
@@ -277,10 +319,18 @@ async fn run_single_attempt(
     whisper_path: &Path,
     model_path: &Path,
     backend: &str,
+    backend_source: &str,
+    queue_wait_ms: i64,
+    backend_probe_ms: i64,
     cancel_token: CancellationToken,
     ffmpeg_sem: Arc<Semaphore>,
     whisper_sem: Arc<Semaphore>,
+    optim: &RuntimeOptimizationConfig,
 ) -> anyhow::Result<()> {
+    let total_start = Instant::now();
+    let mut word_lib_load_ms = 0i64;
+    let mut match_ms = 0i64;
+
     let input_path = Path::new(file_path);
     if !input_path.exists() {
         return Err(anyhow::anyhow!(
@@ -291,13 +341,54 @@ async fn run_single_attempt(
 
     let temp_dir = local_temp_dir();
     let _ = std::fs::create_dir_all(&temp_dir);
-    let wav_path = temp_dir.join(format!("{}.wav", task_id));
-    let output_base = temp_dir.join(format!("{}_whisper", task_id));
 
-    set_running_phase(app, db, task_id, "extract_audio", 10, "extract audio start");
+    let duration_ms = ffmpeg::probe_media_duration_ms(ffmpeg_path, input_path)
+        .await
+        .unwrap_or(0);
+    let segment_plan = build_segment_plan(duration_ms, optim);
+    let use_segmented_asr = segment_plan.len() > 1;
+
     {
-        let _permit = ffmpeg_sem.acquire().await?;
-        ffmpeg::extract_audio(ffmpeg_path, input_path, &wav_path, Some(&cancel_token))
+        let conn = db.conn.lock().map_err(|e| anyhow::anyhow!("DB_WRITE_FAILED: {}", e))?;
+        let _ = insert_task_log(
+            &conn,
+            task_id,
+            "optim",
+            "info",
+            &format!(
+                "seg_asr={} segments={} duration_ms={} whisper_concurrency={}",
+                use_segmented_asr,
+                segment_plan.len(),
+                duration_ms,
+                optim.whisper_concurrency
+            ),
+        );
+    }
+
+    let mut extract_audio_ms = 0i64;
+    let mut asr_ms = 0i64;
+    let mut segments = Vec::new();
+
+    if use_segmented_asr {
+        set_running_phase(app, db, task_id, "segment_extract_asr", 12, "segment asr start");
+        for (seg_idx, (start_ms, duration_ms)) in segment_plan.iter().enumerate() {
+            if cancel_token.is_cancelled() {
+                anyhow::bail!("TASK_CANCELED");
+            }
+
+            let wav_path = temp_dir.join(format!("{}_part_{}.wav", task_id, seg_idx));
+            let output_base = temp_dir.join(format!("{}_part_{}_whisper", task_id, seg_idx));
+
+            let extract_start = Instant::now();
+            let _permit = ffmpeg_sem.acquire().await?;
+            ffmpeg::extract_audio_segment(
+                ffmpeg_path,
+                input_path,
+                &wav_path,
+                Some(*start_ms),
+                Some(*duration_ms),
+                Some(&cancel_token),
+            )
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -308,12 +399,77 @@ async fn run_single_attempt(
                     e
                 )
             })?;
-    }
+            extract_audio_ms += extract_start.elapsed().as_millis() as i64;
+            drop(_permit);
 
-    set_running_phase(app, db, task_id, "asr", 45, "asr start");
-    let segments = {
+            let asr_start = Instant::now();
+            let _permit = whisper_sem.acquire().await?;
+            let mut part_segments = whisper::transcribe(
+                whisper_path,
+                model_path,
+                &wav_path,
+                &output_base,
+                Some(&cancel_token),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "WHISPER_STAGE_FAILED: whisper={} model={} wav={} out={} err={}",
+                    whisper_path.display(),
+                    model_path.display(),
+                    wav_path.display(),
+                    output_base.display(),
+                    e
+                )
+            })?;
+            asr_ms += asr_start.elapsed().as_millis() as i64;
+            drop(_permit);
+
+            for seg in &mut part_segments {
+                seg.offsets.from += *start_ms;
+                seg.offsets.to += *start_ms;
+            }
+            segments.extend(part_segments);
+
+            let progress = (20.0 + (seg_idx + 1) as f32 / segment_plan.len() as f32 * 45.0) as u8;
+            let _ = app.emit(
+                "task_progress",
+                TaskProgressEvent {
+                    task_id: task_id.to_string(),
+                    progress: progress.min(70),
+                    phase: "segment_asr".into(),
+                },
+            );
+
+            let _ = std::fs::remove_file(&wav_path);
+            let _ = std::fs::remove_file(output_base.with_extension("json"));
+        }
+    } else {
+        let wav_path = temp_dir.join(format!("{}.wav", task_id));
+        let output_base = temp_dir.join(format!("{}_whisper", task_id));
+
+        set_running_phase(app, db, task_id, "extract_audio", 10, "extract audio start");
+        extract_audio_ms = {
+            let stage_start = Instant::now();
+            let _permit = ffmpeg_sem.acquire().await?;
+            ffmpeg::extract_audio(ffmpeg_path, input_path, &wav_path, Some(&cancel_token))
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "FFMPEG_STAGE_FAILED: ffmpeg={} input={} output={} err={}",
+                        ffmpeg_path.display(),
+                        input_path.display(),
+                        wav_path.display(),
+                        e
+                    )
+                })?;
+            stage_start.elapsed().as_millis() as i64
+        };
+
+        set_running_phase(app, db, task_id, "asr", 45, "asr start");
+        let stage_start = Instant::now();
         let _permit = whisper_sem.acquire().await?;
-        whisper::transcribe(
+        segments = whisper::transcribe(
             whisper_path,
             model_path,
             &wav_path,
@@ -330,13 +486,22 @@ async fn run_single_attempt(
                 output_base.display(),
                 e
             )
-        })?
-    };
+        })?;
+        asr_ms = stage_start.elapsed().as_millis() as i64;
+
+        let _ = std::fs::remove_file(&wav_path);
+        let _ = std::fs::remove_file(output_base.with_extension("json"));
+    }
 
     let (hits, word_lib_version, word_lib_snapshot) = if detect_violations {
         set_running_phase(app, db, task_id, "match", 75, "word match start");
-        let word_lib = word_library::load_word_library().await?;
+        let lib_load_start = Instant::now();
+        let word_lib = word_library::load_word_library_cached(false).await?;
+        word_lib_load_ms = lib_load_start.elapsed().as_millis() as i64;
+
+        let match_start = Instant::now();
         let hits = word_matcher::match_violations(&segments, &word_lib.words);
+        match_ms = match_start.elapsed().as_millis() as i64;
         (
             hits,
             word_lib.version.clone(),
@@ -373,8 +538,13 @@ async fn run_single_attempt(
             seg_index: h.seg_index as i64,
         })
         .collect::<Vec<_>>();
+    let audio_ms = segments
+        .last()
+        .map(|seg| seg.offsets.to.max(0))
+        .unwrap_or(0);
 
     {
+        let stage_start = Instant::now();
         let mut conn = db
             .conn
             .lock()
@@ -399,6 +569,27 @@ async fn run_single_attempt(
             "info",
             &format!("model={} mode={} succeeded", model, if detect_violations { "detect" } else { "transcribe" }),
         )?;
+        let stage_elapsed = stage_start.elapsed().as_millis() as i64;
+
+        let _ = insert_task_perf_metric(
+            &conn,
+            &TaskPerfMetricInput {
+                task_id: task_id.to_string(),
+                model: model.to_string(),
+                mode: if detect_violations { "detect".into() } else { "transcribe".into() },
+                backend: backend.to_string(),
+                backend_source: backend_source.to_string(),
+                queue_wait_ms,
+                backend_probe_ms,
+                word_lib_load_ms,
+                extract_audio_ms,
+                asr_ms,
+                match_ms,
+                db_write_ms: stage_elapsed,
+                total_ms: total_start.elapsed().as_millis() as i64,
+                audio_ms,
+            },
+        );
     }
 
     let _ = app.emit(
@@ -419,9 +610,6 @@ async fn run_single_attempt(
             error_msg: None,
         },
     );
-
-    let _ = std::fs::remove_file(&wav_path);
-    let _ = std::fs::remove_file(output_base.with_extension("json"));
     Ok(())
 }
 
@@ -506,6 +694,128 @@ fn local_temp_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
     base.join("violation-detector").join("temp")
+}
+
+fn build_segment_plan(duration_ms: i64, optim: &RuntimeOptimizationConfig) -> Vec<(i64, i64)> {
+    if !optim.enable_segment_asr
+        || duration_ms <= 0
+        || duration_ms < optim.segment_trigger_ms.max(1)
+        || optim.segment_chunk_ms <= 0
+    {
+        return vec![(0, duration_ms.max(0))];
+    }
+
+    let mut plan = Vec::new();
+    let mut start = 0i64;
+    let chunk = optim.segment_chunk_ms.max(1);
+    let overlap = optim.segment_overlap_ms.max(0).min(chunk / 4);
+    while start < duration_ms {
+        let remain = duration_ms - start;
+        let dur = remain.min(chunk);
+        plan.push((start, dur));
+        if remain <= chunk {
+            break;
+        }
+        let next_start = start + chunk - overlap;
+        if next_start <= start {
+            break;
+        }
+        start = next_start;
+    }
+
+    if plan.is_empty() {
+        vec![(0, duration_ms.max(0))]
+    } else {
+        plan
+    }
+}
+
+fn env_bool(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(v) => !matches!(v.to_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        Err(_) => default,
+    }
+}
+
+fn env_i64(name: &str, default: i64) -> i64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(default)
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+fn compute_queue_wait_ms(created_at: &str) -> i64 {
+    DateTime::parse_from_rfc3339(created_at)
+        .ok()
+        .and_then(|created| {
+            let now = Utc::now();
+            let created_utc = created.with_timezone(&Utc);
+            let diff = now.signed_duration_since(created_utc).num_milliseconds();
+            Some(diff.max(0))
+        })
+        .unwrap_or(0)
+}
+
+fn backend_to_text(backend: whisper::Backend) -> &'static str {
+    match backend {
+        whisper::Backend::Cuda => "cuda",
+        whisper::Backend::Vulkan => "vulkan",
+        whisper::Backend::Cpu => "cpu",
+    }
+}
+
+fn backend_from_text(backend: &str) -> whisper::Backend {
+    match backend {
+        "cuda" => whisper::Backend::Cuda,
+        "vulkan" => whisper::Backend::Vulkan,
+        _ => whisper::Backend::Cpu,
+    }
+}
+
+async fn resolve_backend_with_cache(
+    db: &DbState,
+    model_name: &str,
+    whisper_path: &Path,
+    model_path: &Path,
+) -> (whisper::Backend, String, i64) {
+    let cache_key = format!(
+        "{}|{}|{}",
+        model_name,
+        whisper_path.display(),
+        model_path.display()
+    );
+    let now = Utc::now().to_rfc3339();
+    if let Ok(conn) = db.conn.lock() {
+        if let Ok(Some(cache)) = get_backend_probe_cache(&conn, &cache_key, &now) {
+            return (backend_from_text(&cache.backend), "cache".into(), cache.probe_ms);
+        }
+    }
+
+    let probe_start = Instant::now();
+    let backend = whisper::detect_backend(whisper_path, model_path).await;
+    let probe_ms = probe_start.elapsed().as_millis() as i64;
+
+    let expires_at = (Utc::now() + chrono::Duration::hours(BACKEND_CACHE_TTL_HOURS)).to_rfc3339();
+    if let Ok(conn) = db.conn.lock() {
+        let _ = upsert_backend_probe_cache(
+            &conn,
+            &cache_key,
+            backend_to_text(backend),
+            probe_ms,
+            &expires_at,
+            None,
+            None,
+        );
+    }
+
+    (backend, "probe".into(), probe_ms)
 }
 
 fn map_error_code(msg: &str) -> (String, String) {

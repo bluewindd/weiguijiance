@@ -1,6 +1,6 @@
 use crate::db::DbState;
 use chrono::{DateTime, Local};
-use rust_xlsxwriter::{Workbook, XlsxError};
+use rust_xlsxwriter::{Color, Format, Workbook, XlsxError};
 use tauri::State;
 
 #[tauri::command]
@@ -26,7 +26,6 @@ struct ExportTask {
 struct ExportViolation {
     file_name: String,
     word: String,
-    category: Option<String>,
     context: String,
     start_ms: Option<i64>,
     end_ms: Option<i64>,
@@ -35,9 +34,6 @@ struct ExportViolation {
 #[derive(Debug)]
 struct ExportTranscript {
     file_name: String,
-    seg_index: i64,
-    start_ms: i64,
-    end_ms: i64,
     text: String,
 }
 
@@ -143,10 +139,9 @@ fn query_violations(
             Ok(ExportViolation {
                 file_name: r.get(0)?,
                 word: r.get(1)?,
-                category: r.get(2)?,
-                context: r.get(3)?,
-                start_ms: r.get(4)?,
-                end_ms: r.get(5)?,
+                context: r.get(2)?,
+                start_ms: r.get(3)?,
+                end_ms: r.get(4)?,
             })
         })?;
         for row in rows {
@@ -158,7 +153,7 @@ fn query_violations(
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT t.file_name, v.word, v.category, v.context, v.start_ms, v.end_ms
+            "SELECT t.file_name, v.word, v.context, v.start_ms, v.end_ms
              FROM violations v
              JOIN tasks t ON t.id = v.task_id
              WHERE t.id IN ({})
@@ -170,10 +165,9 @@ fn query_violations(
             Ok(ExportViolation {
                 file_name: r.get(0)?,
                 word: r.get(1)?,
-                category: r.get(2)?,
-                context: r.get(3)?,
-                start_ms: r.get(4)?,
-                end_ms: r.get(5)?,
+                context: r.get(2)?,
+                start_ms: r.get(3)?,
+                end_ms: r.get(4)?,
             })
         })?;
         for row in rows {
@@ -199,10 +193,7 @@ fn query_transcripts(
         let rows = stmt.query_map([], |r| {
             Ok(ExportTranscript {
                 file_name: r.get(0)?,
-                seg_index: r.get(1)?,
-                start_ms: r.get(2)?,
-                end_ms: r.get(3)?,
-                text: r.get(4)?,
+                text: r.get(1)?,
             })
         })?;
         for row in rows {
@@ -214,7 +205,7 @@ fn query_transcripts(
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT t.file_name, tr.seg_index, tr.start_ms, tr.end_ms, tr.text
+            "SELECT t.file_name, tr.text
              FROM transcripts tr
              JOIN tasks t ON t.id = tr.task_id
              WHERE t.id IN ({})
@@ -225,10 +216,7 @@ fn query_transcripts(
         let rows = stmt.query_map(rusqlite::params_from_iter(task_ids.iter()), |r| {
             Ok(ExportTranscript {
                 file_name: r.get(0)?,
-                seg_index: r.get(1)?,
-                start_ms: r.get(2)?,
-                end_ms: r.get(3)?,
-                text: r.get(4)?,
+                text: r.get(1)?,
             })
         })?;
         for row in rows {
@@ -245,6 +233,8 @@ fn write_workbook(
     transcripts: &[ExportTranscript],
 ) -> Result<(), XlsxError> {
     let mut workbook = Workbook::new();
+    let keyword_format = Format::new().set_bold().set_font_color(Color::Red);
+    let wrap_format = Format::new().set_text_wrap();
 
     let summary = workbook.add_worksheet();
     summary.set_name("汇总")?;
@@ -271,43 +261,78 @@ fn write_workbook(
     }
 
     let detail = workbook.add_worksheet();
-    detail.set_name("明细")?;
+    detail.set_name("违规内容")?;
     detail.write_string(0, 0, "文件名")?;
-    detail.write_string(0, 1, "违规词")?;
-    detail.write_string(0, 2, "分类")?;
+    detail.write_string(0, 1, "时间")?;
+    detail.write_string(0, 2, "关键词")?;
     detail.write_string(0, 3, "上下文")?;
-    detail.write_string(0, 4, "开始时间(ms)")?;
-    detail.write_string(0, 5, "结束时间(ms)")?;
 
     for (idx, v) in violations.iter().enumerate() {
         let row = (idx + 1) as u32;
         detail.write_string(row, 0, &v.file_name)?;
-        detail.write_string(row, 1, &v.word)?;
-        detail.write_string(row, 2, v.category.as_deref().unwrap_or("-"))?;
-        detail.write_string(row, 3, &v.context)?;
-        detail.write_string(row, 4, &v.start_ms.map(|x| x.to_string()).unwrap_or_else(|| "-".into()))?;
-        detail.write_string(row, 5, &v.end_ms.map(|x| x.to_string()).unwrap_or_else(|| "-".into()))?;
+        detail.write_string(row, 1, &format_time_range(v.start_ms, v.end_ms))?;
+        detail.write_string_with_format(row, 2, &v.word, &keyword_format)?;
+        detail.write_string_with_format(row, 3, &v.context, &wrap_format)?;
     }
 
     let transcript_sheet = workbook.add_worksheet();
-    transcript_sheet.set_name("转写")?;
+    transcript_sheet.set_name("转写内容")?;
     transcript_sheet.write_string(0, 0, "文件名")?;
-    transcript_sheet.write_string(0, 1, "序号")?;
-    transcript_sheet.write_string(0, 2, "开始时间(ms)")?;
-    transcript_sheet.write_string(0, 3, "结束时间(ms)")?;
-    transcript_sheet.write_string(0, 4, "文本")?;
-
-    for (idx, t) in transcripts.iter().enumerate() {
+    transcript_sheet.write_string(0, 1, "转写文本")?;
+    for (idx, (file_name, text)) in merge_transcript_text(transcripts).into_iter().enumerate() {
         let row = (idx + 1) as u32;
-        transcript_sheet.write_string(row, 0, &t.file_name)?;
-        transcript_sheet.write_number(row, 1, t.seg_index as f64)?;
-        transcript_sheet.write_number(row, 2, t.start_ms as f64)?;
-        transcript_sheet.write_number(row, 3, t.end_ms as f64)?;
-        transcript_sheet.write_string(row, 4, &t.text)?;
+        transcript_sheet.write_string(row, 0, &file_name)?;
+        transcript_sheet.write_string_with_format(row, 1, &text, &wrap_format)?;
     }
 
     workbook.save(output)?;
     Ok(())
+}
+
+fn merge_transcript_text(transcripts: &[ExportTranscript]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut index_by_file: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+    for t in transcripts {
+        let idx = if let Some(idx) = index_by_file.get(&t.file_name) {
+            *idx
+        } else {
+            let idx = out.len();
+            index_by_file.insert(t.file_name.clone(), idx);
+            out.push((t.file_name.clone(), String::new()));
+            idx
+        };
+
+        let segment = t.text.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        let text = &mut out[idx].1;
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(segment);
+    }
+
+    out
+}
+
+fn format_time_range(start_ms: Option<i64>, end_ms: Option<i64>) -> String {
+    match (start_ms, end_ms) {
+        (Some(start), Some(end)) => format!("{} - {}", format_ms(start), format_ms(end)),
+        (Some(start), None) => format!("{} - -", format_ms(start)),
+        (None, Some(end)) => format!("- - {}", format_ms(end)),
+        (None, None) => "-".into(),
+    }
+}
+
+fn format_ms(ms: i64) -> String {
+    let ms = ms.max(0) as u64;
+    let hours = ms / 3_600_000;
+    let minutes = (ms % 3_600_000) / 60_000;
+    let seconds = (ms % 60_000) / 1_000;
+    let millis = ms % 1_000;
+    format!("{hours:02}:{minutes:02}:{seconds:02}.{millis:03}")
 }
 
 fn compute_elapsed_sec(created_at: &str, finished_at: Option<&str>) -> String {

@@ -41,8 +41,6 @@ pub struct Offsets {
 #[derive(Debug, Clone, Copy)]
 pub enum ErrorCode {
     WhisperTimeout,
-    WhisperAsrFailed,
-    WhisperParseError,
 }
 
 pub async fn transcribe(

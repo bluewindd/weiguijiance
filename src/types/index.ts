@@ -9,10 +9,36 @@ export interface Task {
   retryCount: number;
   createdAt: string;
   model?: string;
+  archivedAt?: string | null;
+  archiveReason?: string | null;
   progress?: number;
   phase?: string;
   errorCode?: string;
   errorMsg?: string;
+}
+
+export interface TaskPage {
+  rows: Task[];
+  total: number;
+}
+
+export interface TaskPerfMetric {
+  id: number;
+  taskId: string;
+  model: string;
+  mode: "detect" | "transcribe" | string;
+  backend: string;
+  backendSource: "cache" | "probe" | string;
+  queueWaitMs: number;
+  backendProbeMs: number;
+  wordLibLoadMs: number;
+  extractAudioMs: number;
+  asrMs: number;
+  matchMs: number;
+  dbWriteMs: number;
+  totalMs: number;
+  audioMs: number;
+  createdAt: string;
 }
 
 export interface CheckItem {

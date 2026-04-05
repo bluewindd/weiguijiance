@@ -195,11 +195,41 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .panel-head h2 {
   margin: 0;
   font-size: 18px;
+}
+
+.panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.task-filters {
+  margin-top: 10px;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.task-search {
+  min-width: 220px;
+  flex: 1;
+}
+
+.archived-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: 13px;
 }
 
 .task-list {
@@ -264,6 +294,11 @@ button:disabled {
 .badge-canceled {
   color: var(--warning);
   border-color: color-mix(in srgb, var(--warning) 70%, black 30%);
+}
+
+.badge-archived {
+  color: #c4b5fd;
+  border-color: #7c3aed;
 }
 
 .progress-wrap {
@@ -341,6 +376,13 @@ button:disabled {
   gap: 14px;
   justify-content: flex-end;
   background: color-mix(in srgb, var(--bg-secondary) 90%, black 10%);
+}
+
+.perf-summary {
+  margin-top: 10px;
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 
 .muted {

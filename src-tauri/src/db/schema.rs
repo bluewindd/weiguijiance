@@ -19,7 +19,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   finished_at   TEXT,
   error_code    TEXT,
   error_msg     TEXT,
-  retry_count   INTEGER DEFAULT 0
+  retry_count   INTEGER DEFAULT 0,
+  archived_at   TEXT,
+  archive_reason TEXT
 );
 
 CREATE TABLE IF NOT EXISTS transcripts (
@@ -62,10 +64,42 @@ CREATE TABLE IF NOT EXISTS word_library_snapshots (
   saved_at   TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS backend_probe_cache (
+  cache_key        TEXT PRIMARY KEY,
+  backend          TEXT NOT NULL,
+  probe_ms         INTEGER NOT NULL,
+  updated_at       TEXT NOT NULL,
+  expires_at       TEXT NOT NULL,
+  whisper_version  TEXT,
+  model_sha256     TEXT
+);
+
+CREATE TABLE IF NOT EXISTS task_perf_metrics (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id           TEXT NOT NULL,
+  model             TEXT NOT NULL,
+  mode              TEXT NOT NULL,
+  backend           TEXT NOT NULL,
+  backend_source    TEXT NOT NULL,
+  queue_wait_ms     INTEGER NOT NULL DEFAULT 0,
+  backend_probe_ms  INTEGER NOT NULL DEFAULT 0,
+  word_lib_load_ms  INTEGER NOT NULL DEFAULT 0,
+  extract_audio_ms  INTEGER NOT NULL DEFAULT 0,
+  asr_ms            INTEGER NOT NULL DEFAULT 0,
+  match_ms          INTEGER NOT NULL DEFAULT 0,
+  db_write_ms       INTEGER NOT NULL DEFAULT 0,
+  total_ms          INTEGER NOT NULL DEFAULT 0,
+  audio_ms          INTEGER NOT NULL DEFAULT 0,
+  created_at        TEXT NOT NULL,
+  FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_archived_created ON tasks(archived_at, created_at);
 CREATE INDEX IF NOT EXISTS idx_violations_task ON violations(task_id);
 CREATE INDEX IF NOT EXISTS idx_transcripts_task ON transcripts(task_id);
+CREATE INDEX IF NOT EXISTS idx_perf_task_created ON task_perf_metrics(task_id, created_at);
 "#;
 
 pub fn apply_pragmas(conn: &Connection) -> Result<()> {
@@ -81,5 +115,20 @@ PRAGMA busy_timeout=5000;
 
 pub fn create_tables(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA_SQL)?;
+    ensure_task_column(conn, "archived_at", "TEXT")?;
+    ensure_task_column(conn, "archive_reason", "TEXT")?;
+    Ok(())
+}
+
+fn ensure_task_column(conn: &Connection, column_name: &str, column_type: &str) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
+    let columns = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if columns.iter().any(|c| c == column_name) {
+        return Ok(());
+    }
+    let sql = format!("ALTER TABLE tasks ADD COLUMN {} {}", column_name, column_type);
+    conn.execute_batch(&sql)?;
     Ok(())
 }
