@@ -93,7 +93,13 @@ pub async fn transcribe(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
     hide_console_window(&mut cmd);
-    let mut child = cmd.spawn()?;
+    let mut child = cmd.spawn().map_err(|e| {
+        anyhow!(
+            "WHISPER_LAUNCH_FAILED: {}{}",
+            e,
+            windows_runtime_hint(None)
+        )
+    })?;
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -125,9 +131,12 @@ pub async fn transcribe(
     let stderr_text = String::from_utf8_lossy(&stderr_raw).to_string();
 
     if !status.success() {
+        let code = status.code();
         bail!(
-            "WHISPER_ASR_FAILED: {}",
-            tail_lines(&stderr_text, 4)
+            "WHISPER_ASR_FAILED: code={:?}; {}{}",
+            code,
+            tail_lines(&stderr_text, 4),
+            windows_runtime_hint(code)
         );
     }
 
@@ -191,6 +200,25 @@ pub async fn transcribe(
         segments: result.transcription,
         backend,
     })
+}
+
+fn windows_runtime_hint(code: Option<i32>) -> String {
+    #[cfg(windows)]
+    {
+        match code {
+            Some(-1073741515) => {
+                " ; hint=missing runtime dll, please install Microsoft Visual C++ Redistributable 2015-2022 (x64)".to_string()
+            }
+            Some(-1073741819) => {
+                " ; hint=runtime crashed (0xC0000005), try updating GPU driver / disable CUDA runtime on this machine / reinstall VC++ Redistributable".to_string()
+            }
+            _ => " ; hint=if this machine is new, install Microsoft Visual C++ Redistributable 2015-2022 (x64)".to_string(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        String::new()
+    }
 }
 
 pub async fn detect_backend(whisper_path: &Path, model_path: &Path) -> Backend {

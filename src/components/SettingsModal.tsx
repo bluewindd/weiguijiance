@@ -54,6 +54,39 @@ export function SettingsModal({ open, pendingSettings, onClose, onSave, onCheckU
             </select>
           </label>
 
+          <label>
+            ASR引擎
+            <select
+              value={pendingSettings.asrEngine ?? "whisper-cli"}
+              onChange={(e) =>
+                onChange({
+                  ...pendingSettings,
+                  asrEngine: e.target.value as "whisper-cli" | "faster-whisper",
+                })
+              }
+            >
+              <option value="whisper-cli">whisper-cli（内置，稳定）</option>
+              <option value="faster-whisper">faster-whisper（实验提速）</option>
+            </select>
+          </label>
+
+          <label>
+            吞吐预设
+            <select
+              value={pendingSettings.throughputPreset ?? "balanced"}
+              onChange={(e) =>
+                onChange({
+                  ...pendingSettings,
+                  throughputPreset: e.target.value as "stable" | "balanced" | "turbo",
+                })
+              }
+            >
+              <option value="stable">稳定（低并发）</option>
+              <option value="balanced">均衡（推荐）</option>
+              <option value="turbo">极速（高并发）</option>
+            </select>
+          </label>
+
           <label className="settings-check">
             <input
               type="checkbox"

@@ -21,6 +21,21 @@ npm run smoke:backend
 npm run build
 ```
 
+## faster-whisper（内置 Python Runtime）可选加速
+
+项目已支持双引擎（设置中心可切换）：
+- `whisper-cli`（默认稳定）
+- `faster-whisper`（实验提速）
+- 吞吐预设：`稳定` / `均衡` / `极速`
+
+如需给**无开发环境**的剪辑机启用 `faster-whisper`，先在打包机执行：
+
+```powershell
+npm run setup:faster-runtime
+```
+
+该脚本会准备 `src-tauri/resources/python_runtime`（便携 Python + faster-whisper），安装包会自动携带该目录。
+
 ## 发布原则
 
 1. 本机只做预检，不作为最终安装包依据  

@@ -14,12 +14,21 @@ on:
         options:
           - "false"
           - "true"
+      bundle_faster_runtime:
+        description: "是否在安装包内置 faster-whisper Python Runtime"
+        required: true
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
 
 jobs:
   build-windows:
     runs-on: windows-latest
     env:
       BUNDLE_MODEL: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.bundle_model || 'false' }}
+      BUNDLE_FASTER_RUNTIME: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.bundle_faster_runtime || 'true' }}
 
     steps:
       # ── 1. 拉取代码 ──────────────────────────────────────────────
@@ -55,6 +64,13 @@ jobs:
       # ── 5. 安装前端依赖 ─────────────────────────────────────────
       - name: Install npm dependencies
         run: npm ci
+
+      # ── 5.1 准备 faster-whisper 内置 Runtime（可选）─────────────
+      - name: Setup bundled faster-whisper runtime
+        if: env.BUNDLE_FASTER_RUNTIME == 'true'
+        shell: pwsh
+        run: |
+          npm run setup:faster-runtime
 
       # ── 5.1 Fail-fast 检查：Tauri 前后端版本主次号一致 ──────────
       - name: Verify Tauri package versions
@@ -190,6 +206,11 @@ jobs:
             $required += "src-tauri\resources\models\ggml-small.bin"
           } else {
             $required += "src-tauri\resources\models\placeholder.txt"
+          }
+          if ("$env:BUNDLE_FASTER_RUNTIME" -eq "true") {
+            $required += "src-tauri\resources\python_runtime\python.exe"
+          } else {
+            $required += "src-tauri\resources\python_runtime\placeholder.txt"
           }
 
           $required | ForEach-Object {

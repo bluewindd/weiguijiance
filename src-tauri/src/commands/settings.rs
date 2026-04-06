@@ -9,6 +9,8 @@ const SETTINGS_KEY: &str = "ui_settings_v1";
 pub struct AppSettings {
     pub default_model: String,
     pub default_mode: String,
+    pub asr_engine: Option<String>,
+    pub throughput_preset: Option<String>,
     pub auto_check_update: bool,
     pub skipped_update_version: Option<String>,
     pub path_batch_input: Option<String>,
@@ -20,6 +22,8 @@ impl Default for AppSettings {
         Self {
             default_model: "small".into(),
             default_mode: "detect".into(),
+            asr_engine: Some("whisper-cli".into()),
+            throughput_preset: Some("balanced".into()),
             auto_check_update: true,
             skipped_update_version: None,
             path_batch_input: Some(String::new()),
@@ -66,6 +70,15 @@ fn sanitize_settings(input: AppSettings) -> AppSettings {
         "transcribe" => "transcribe".to_string(),
         _ => "detect".to_string(),
     };
+    let asr_engine = match input.asr_engine.as_deref() {
+        Some("faster-whisper") => Some("faster-whisper".to_string()),
+        _ => Some("whisper-cli".to_string()),
+    };
+    let throughput_preset = match input.throughput_preset.as_deref() {
+        Some("stable") => Some("stable".to_string()),
+        Some("turbo") => Some("turbo".to_string()),
+        _ => Some("balanced".to_string()),
+    };
     let skipped_update_version = input
         .skipped_update_version
         .and_then(|v| {
@@ -81,6 +94,8 @@ fn sanitize_settings(input: AppSettings) -> AppSettings {
     AppSettings {
         default_model,
         default_mode,
+        asr_engine,
+        throughput_preset,
         auto_check_update: input.auto_check_update,
         skipped_update_version,
         path_batch_input,

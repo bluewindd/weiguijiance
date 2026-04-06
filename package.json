@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "check:resources": "powershell -ExecutionPolicy Bypass -File scripts/verify-resources.ps1",
-    "smoke:backend": "powershell -ExecutionPolicy Bypass -File scripts/smoke-backend.ps1"
+    "smoke:backend": "powershell -ExecutionPolicy Bypass -File scripts/smoke-backend.ps1",
+    "setup:faster-runtime": "powershell -ExecutionPolicy Bypass -File scripts/setup-faster-whisper-runtime.ps1"
   },
   "dependencies": {
     "react": "^19.1.0",

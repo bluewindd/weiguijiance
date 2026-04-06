@@ -1,4 +1,5 @@
 use crate::core::{has_nvidia_gpu, resolve_resource_path};
+use crate::core::faster_whisper;
 use crate::core::model_manager::ensure_model;
 use crate::core::whisper;
 use crate::core::word_library;
@@ -20,12 +21,13 @@ pub struct CheckItem {
 
 #[tauri::command]
 pub async fn run_system_check(db_state: State<'_, DbState>) -> Result<Vec<CheckItem>, String> {
-    let mut items = Vec::with_capacity(8);
+    let mut items = Vec::with_capacity(10);
 
     items.push(check_webview2());
     items.push(check_binary("ffmpeg.exe", "ffmpeg.exe"));
     items.push(check_binary("whisper-cli.exe", "whisper-cli.exe"));
     items.push(check_whisper_runtime());
+    items.push(check_faster_whisper_runtime());
     items.push(check_backend().await);
     items.push(check_default_model_file());
     items.push(check_word_library().await);
@@ -75,10 +77,7 @@ fn check_whisper_runtime() -> CheckItem {
         Ok(o) => CheckItem {
             name: "WhisperRuntime".into(),
             status: "fail".into(),
-            message: format!(
-                "whisper-cli launch failed (code={:?}). Please install Microsoft Visual C++ Redistributable 2015-2022 (x64).",
-                o.status.code()
-            ),
+            message: whisper_runtime_fail_message(o.status.code()),
         },
         Err(e) => CheckItem {
             name: "WhisperRuntime".into(),
@@ -161,6 +160,22 @@ fn check_webview2() -> CheckItem {
         name: "WebView2".into(),
         status: "warn".into(),
         message: "registry key not found (runtime probe failed)".into(),
+    }
+}
+
+fn check_faster_whisper_runtime() -> CheckItem {
+    let probe = faster_whisper::probe_runtime();
+    CheckItem {
+        name: "FasterWhisper".into(),
+        status: if probe.ok { "ok" } else { "warn" }.into(),
+        message: if probe.ok {
+            format!("available: {}", probe.message)
+        } else {
+            format!(
+                "{}; only needed when ASR引擎选择 faster-whisper",
+                probe.message
+            )
+        },
     }
 }
 
@@ -342,5 +357,16 @@ fn check_output_dir_writable() -> CheckItem {
             status: "fail".into(),
             message: format!("write failed: {}", e),
         },
+    }
+}
+
+fn whisper_runtime_fail_message(code: Option<i32>) -> String {
+    match code {
+        Some(-1073741515) => "whisper-cli launch failed (0xC0000135 / missing dll). Please install Microsoft Visual C++ Redistributable 2015-2022 (x64).".into(),
+        Some(-1073741819) => "whisper-cli launch failed (0xC0000005 / access violation). On some PCs this is caused by old GPU driver or CUDA runtime mismatch. Please update GPU driver, then install/repair Microsoft Visual C++ Redistributable 2015-2022 (x64).".into(),
+        _ => format!(
+            "whisper-cli launch failed (code={:?}). Please install/repair Microsoft Visual C++ Redistributable 2015-2022 (x64).",
+            code
+        ),
     }
 }

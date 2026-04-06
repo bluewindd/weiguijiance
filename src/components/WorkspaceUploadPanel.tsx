@@ -3,6 +3,7 @@ import type { LocalFile } from "../types";
 type WorkspaceUploadPanelProps = {
   dragOver: boolean;
   model: "small" | "large-v3-turbo";
+  asrEngine?: "whisper-cli" | "faster-whisper";
   taskMode: "detect" | "transcribe";
   submitting: boolean;
   files: LocalFile[];
@@ -24,6 +25,7 @@ type WorkspaceUploadPanelProps = {
 export function WorkspaceUploadPanel({
   dragOver,
   model,
+  asrEngine,
   taskMode,
   submitting,
   files,
@@ -62,7 +64,8 @@ export function WorkspaceUploadPanel({
           选择文件
         </button>
         <span className="muted">
-          当前模型：{model} ｜ 当前模式：{taskMode === "detect" ? "违规检测" : "仅转写"}
+          当前模型：{model} ｜ ASR引擎：{asrEngine ?? "whisper-cli"} ｜ 当前模式：
+          {taskMode === "detect" ? "违规检测" : "仅转写"}
         </span>
         <button type="button" onClick={onOpenSettings}>
           去设置修改

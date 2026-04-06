@@ -98,6 +98,8 @@ export interface ScanMediaResult {
 export interface AppSettings {
   defaultModel: "small" | "large-v3-turbo";
   defaultMode: "detect" | "transcribe";
+  asrEngine?: "whisper-cli" | "faster-whisper";
+  throughputPreset?: "stable" | "balanced" | "turbo";
   autoCheckUpdate: boolean;
   skippedUpdateVersion?: string | null;
   pathBatchInput?: string;

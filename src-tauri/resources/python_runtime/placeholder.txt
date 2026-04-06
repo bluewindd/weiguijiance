@@ -1,0 +1,1 @@
+runtime will be prepared by scripts/setup-faster-whisper-runtime.ps1

@@ -1,4 +1,5 @@
 use crate::core::ffmpeg;
+use crate::core::faster_whisper;
 use crate::core::model_manager::ensure_model;
 use crate::core::model_manager::normalized_model_name;
 use crate::core::t2s::to_simplified;
@@ -7,10 +8,10 @@ use crate::core::word_library;
 use crate::core::word_matcher;
 use crate::core::{has_nvidia_gpu, resolve_resource_path};
 use crate::db::queries::{
-    clear_task_outputs, get_task_detail, increment_retry_count, insert_task_log, insert_transcripts,
-    insert_task_perf_metric, insert_violations, mark_task_success, update_task_status, upsert_backend_probe_cache,
-    upsert_word_library_snapshot, get_backend_probe_cache, list_recoverable_tasks, mark_running_tasks_recovered,
-    TaskPerfMetricInput, TranscriptInput, ViolationInput,
+    clear_task_outputs, get_app_setting, get_backend_probe_cache, get_task_detail, increment_retry_count,
+    insert_task_log, insert_task_perf_metric, insert_transcripts, insert_violations, list_recoverable_tasks,
+    mark_running_tasks_recovered, mark_task_success, update_task_status, upsert_backend_probe_cache,
+    upsert_word_library_snapshot, TaskPerfMetricInput, TranscriptInput, ViolationInput,
 };
 use crate::db::DbState;
 use chrono::{DateTime, Utc};
@@ -26,6 +27,22 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_AUTO_RETRY: usize = 3;
 const BACKEND_CACHE_TTL_HOURS: i64 = 24;
+const SETTINGS_KEY: &str = "ui_settings_v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AsrEngine {
+    WhisperCli,
+    FasterWhisper,
+}
+
+impl AsrEngine {
+    fn as_str(self) -> &'static str {
+        match self {
+            AsrEngine::WhisperCli => "whisper-cli",
+            AsrEngine::FasterWhisper => "faster-whisper",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct RuntimeOptimizationConfig {
@@ -39,19 +56,29 @@ struct RuntimeOptimizationConfig {
 }
 
 impl RuntimeOptimizationConfig {
-    fn from_env() -> Self {
-        let enable_throughput = env_bool("VD_ENABLE_THROUGHPUT_OPT", true);
-        let whisper_default = if enable_throughput { 2 } else { 1 };
+    fn from_env_with_preset(preset: ThroughputPreset) -> Self {
+        let (ffmpeg_default, whisper_default, inflight_default, trigger_default, chunk_default) = match preset {
+            ThroughputPreset::Stable => (2, 1, 4, 20 * 60 * 1000, 10 * 60 * 1000),
+            ThroughputPreset::Balanced => (4, 2, 8, 15 * 60 * 1000, 8 * 60 * 1000),
+            ThroughputPreset::Turbo => (6, 3, 12, 12 * 60 * 1000, 6 * 60 * 1000),
+        };
         Self {
             enable_segment_asr: env_bool("VD_ENABLE_SEGMENT_ASR", true),
-            segment_trigger_ms: env_i64("VD_SEGMENT_TRIGGER_MS", 15 * 60 * 1000),
-            segment_chunk_ms: env_i64("VD_SEGMENT_CHUNK_MS", 8 * 60 * 1000),
+            segment_trigger_ms: env_i64("VD_SEGMENT_TRIGGER_MS", trigger_default),
+            segment_chunk_ms: env_i64("VD_SEGMENT_CHUNK_MS", chunk_default),
             segment_overlap_ms: env_i64("VD_SEGMENT_OVERLAP_MS", 0),
-            ffmpeg_concurrency: env_usize("VD_FFMPEG_CONCURRENCY", 4),
+            ffmpeg_concurrency: env_usize("VD_FFMPEG_CONCURRENCY", ffmpeg_default),
             whisper_concurrency: env_usize("VD_WHISPER_CONCURRENCY", whisper_default),
-            max_inflight_tasks: env_usize("VD_MAX_INFLIGHT_TASKS", 8),
+            max_inflight_tasks: env_usize("VD_MAX_INFLIGHT_TASKS", inflight_default),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThroughputPreset {
+    Stable,
+    Balanced,
+    Turbo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,7 +175,8 @@ pub fn new_task_queue() -> (TaskQueueState, mpsc::UnboundedReceiver<QueueTask>) 
 }
 
 pub fn start_worker(app: AppHandle, db: DbState, queue: TaskQueueState, mut rx: mpsc::UnboundedReceiver<QueueTask>) {
-    let optim = RuntimeOptimizationConfig::from_env();
+    let preset = resolve_throughput_preset(&db);
+    let optim = RuntimeOptimizationConfig::from_env_with_preset(preset);
     let ffmpeg_sem = Arc::new(Semaphore::new(optim.ffmpeg_concurrency.max(1)));
     let whisper_sem = Arc::new(Semaphore::new(optim.whisper_concurrency.max(1)));
     let inflight_sem = Arc::new(Semaphore::new(optim.max_inflight_tasks.max(1)));
@@ -238,42 +266,72 @@ async fn process_task(
     };
 
     let ffmpeg_path = resolve_resource_path("ffmpeg.exe");
-    let (whisper_path, whisper_runtime) = resolve_whisper_runtime_path();
-    let (model_name, detect_violations) = parse_task_mode(&task_detail.model);
-    let model_path = match ensure_model(model_name).await {
-        Ok(path) => path,
-        Err(e) => {
-            mark_failed(&app, &db, &task.task_id, "MODEL_NOT_FOUND", &e.to_string()).await;
-            return;
-        }
+    let mut asr_engine = resolve_asr_engine(&db);
+    let (mut whisper_path, mut whisper_runtime) = match asr_engine {
+        AsrEngine::WhisperCli => resolve_whisper_runtime_path(),
+        AsrEngine::FasterWhisper => (PathBuf::new(), "faster-whisper-python"),
     };
+    let (model_name, detect_violations) = parse_task_mode(&task_detail.model);
+    let mut model_path: Option<PathBuf> = None;
 
     if !ffmpeg_path.exists() {
         mark_failed(&app, &db, &task.task_id, "FFMPEG_NOT_FOUND", "ffmpeg.exe not found").await;
         return;
     }
-    if !whisper_path.exists() {
-        mark_failed(
-            &app,
-            &db,
-            &task.task_id,
-            "WHISPER_NOT_FOUND",
-            &format!("whisper runtime not found: {}", whisper_path.display()),
-        )
-        .await;
-        return;
-    }
     let queue_wait_ms = compute_queue_wait_ms(&task_detail.created_at);
-    let (backend, backend_source, backend_probe_ms) =
-        resolve_backend_with_cache(&db, model_name, &whisper_path, &model_path).await;
-    let backend_text = backend_to_text(backend);
+    let mut backend = if has_nvidia_gpu() {
+        whisper::Backend::Cuda
+    } else {
+        whisper::Backend::Cpu
+    };
+    let mut backend_source = "engine-default".to_string();
+    let mut backend_probe_ms = 0i64;
+    if asr_engine == AsrEngine::WhisperCli {
+        let ensured_model = match ensure_model(model_name).await {
+            Ok(path) => path,
+            Err(e) => {
+                mark_failed(&app, &db, &task.task_id, "MODEL_NOT_FOUND", &e.to_string()).await;
+                return;
+            }
+        };
+        model_path = Some(ensured_model);
+        if !whisper_path.exists() {
+            mark_failed(
+                &app,
+                &db,
+                &task.task_id,
+                "WHISPER_NOT_FOUND",
+                &format!("whisper runtime not found: {}", whisper_path.display()),
+            )
+            .await;
+            return;
+        }
+        if let Some(model_path_ref) = model_path.as_deref() {
+            let (detected_backend, detected_source, detected_probe_ms) =
+                resolve_backend_with_cache(&db, model_name, &whisper_path, model_path_ref).await;
+            backend = detected_backend;
+            backend_source = detected_source;
+            backend_probe_ms = detected_probe_ms;
+        }
+    }
+    let mut backend_text = backend_to_text(backend).to_string();
     if let Ok(conn) = db.conn.lock() {
+        let runtime_path = if whisper_path.as_os_str().is_empty() {
+            "-".to_string()
+        } else {
+            whisper_path.display().to_string()
+        };
         let _ = insert_task_log(
             &conn,
             &task.task_id,
             "runtime",
             "info",
-            &format!("whisper_runtime={} path={}", whisper_runtime, whisper_path.display()),
+            &format!(
+                "asr_engine={} runtime={} path={}",
+                asr_engine.as_str(),
+                whisper_runtime,
+                runtime_path
+            ),
         );
     }
 
@@ -285,10 +343,11 @@ async fn process_task(
             &task_detail.file_path,
             model_name,
             detect_violations,
+            asr_engine,
             &ffmpeg_path,
             &whisper_path,
-            &model_path,
-            backend_text,
+            model_path.as_deref(),
+            &backend_text,
             &backend_source,
             queue_wait_ms,
             backend_probe_ms,
@@ -306,6 +365,84 @@ async fn process_task(
                 if code == "TASK_CANCELED" {
                     mark_canceled(&app, &db, &task_detail.id, "running").await;
                     return;
+                }
+                if asr_engine == AsrEngine::FasterWhisper
+                    && matches!(
+                        code.as_str(),
+                        "FASTER_WHISPER_LAUNCH_FAILED" | "FASTER_WHISPER_PARSE_ERROR"
+                    )
+                {
+                    asr_engine = AsrEngine::WhisperCli;
+                    let ensured_model = match ensure_model(model_name).await {
+                        Ok(path) => path,
+                        Err(e) => {
+                            mark_failed(&app, &db, &task_detail.id, "MODEL_NOT_FOUND", &e.to_string()).await;
+                            return;
+                        }
+                    };
+                    model_path = Some(ensured_model);
+                    let (next_path, next_runtime) = resolve_whisper_runtime_path();
+                    whisper_path = next_path;
+                    whisper_runtime = next_runtime;
+                    if let Some(model_path_ref) = model_path.as_deref() {
+                        let (next_backend, next_source, next_probe_ms) =
+                            resolve_backend_with_cache(&db, model_name, &whisper_path, model_path_ref).await;
+                        backend = next_backend;
+                        backend_source = format!("{}+fallback_whisper_cli", next_source);
+                        backend_probe_ms = next_probe_ms;
+                        backend_text = backend_to_text(backend).to_string();
+                    }
+                    if let Ok(conn) = db.conn.lock() {
+                        let _ = insert_task_log(
+                            &conn,
+                            &task_detail.id,
+                            "runtime",
+                            "warn",
+                            &format!(
+                                "faster-whisper unavailable, switched to whisper-cli; code={} path={}",
+                                code,
+                                whisper_path.display()
+                            ),
+                        );
+                    }
+                    sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                if whisper_runtime == "cuda-bundle"
+                    && matches!(
+                        code.as_str(),
+                        "WHISPER_LAUNCH_FAILED" | "WHISPER_STAGE_FAILED" | "WHISPER_ASR_FAILED"
+                    )
+                {
+                    let cpu_runtime = resolve_resource_path("whisper-cli.exe");
+                    if cpu_runtime.exists() && cpu_runtime != whisper_path {
+                        whisper_path = cpu_runtime;
+                        whisper_runtime = "cpu-fallback";
+                        if let Some(model_path_ref) = model_path.as_deref() {
+                            let (next_backend, next_source, next_probe_ms) =
+                                resolve_backend_with_cache(&db, model_name, &whisper_path, model_path_ref).await;
+                            backend = next_backend;
+                            backend_source = format!("{}+cpu_fallback", next_source);
+                            backend_probe_ms = next_probe_ms;
+                            backend_text = backend_to_text(backend).to_string();
+                        }
+
+                        if let Ok(conn) = db.conn.lock() {
+                            let _ = insert_task_log(
+                                &conn,
+                                &task_detail.id,
+                                "runtime",
+                                "warn",
+                                &format!(
+                                    "cuda runtime failed, switched to cpu runtime; code={} path={}",
+                                    code,
+                                    whisper_path.display()
+                                ),
+                            );
+                        }
+                        sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
                 }
                 {
                     let conn = match db.conn.lock() {
@@ -358,9 +495,10 @@ async fn run_single_attempt(
     file_path: &str,
     model: &str,
     detect_violations: bool,
+    asr_engine: AsrEngine,
     ffmpeg_path: &Path,
     whisper_path: &Path,
-    model_path: &Path,
+    model_path: Option<&Path>,
     backend: &str,
     backend_source: &str,
     queue_wait_ms: i64,
@@ -448,20 +586,23 @@ async fn run_single_attempt(
 
             let asr_start = Instant::now();
             let _permit = whisper_sem.acquire().await?;
-            let transcribe_res = whisper::transcribe(
+            let transcribe_res = transcribe_with_engine(
+                asr_engine,
+                model,
                 whisper_path,
                 model_path,
                 &wav_path,
                 &output_base,
-                Some(whisper::Backend::Cuda),
+                Some(backend_from_text(backend)),
                 Some(&cancel_token),
             )
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
-                    "WHISPER_STAGE_FAILED: whisper={} model={} wav={} out={} err={}",
+                    "WHISPER_STAGE_FAILED: engine={} whisper={} model={} wav={} out={} err={}",
+                    asr_engine.as_str(),
                     whisper_path.display(),
-                    model_path.display(),
+                    model_path.map(|p| p.display().to_string()).unwrap_or_else(|| model.to_string()),
                     wav_path.display(),
                     output_base.display(),
                     e
@@ -516,20 +657,23 @@ async fn run_single_attempt(
         set_running_phase(app, db, task_id, "asr", 45, "asr start");
         let stage_start = Instant::now();
         let _permit = whisper_sem.acquire().await?;
-        let transcribe_res = whisper::transcribe(
+        let transcribe_res = transcribe_with_engine(
+            asr_engine,
+            model,
             whisper_path,
             model_path,
             &wav_path,
             &output_base,
-            Some(whisper::Backend::Cuda),
+            Some(backend_from_text(backend)),
             Some(&cancel_token),
         )
         .await
         .map_err(|e| {
             anyhow::anyhow!(
-                "WHISPER_STAGE_FAILED: whisper={} model={} wav={} out={} err={}",
+                "WHISPER_STAGE_FAILED: engine={} whisper={} model={} wav={} out={} err={}",
+                asr_engine.as_str(),
                 whisper_path.display(),
-                model_path.display(),
+                model_path.map(|p| p.display().to_string()).unwrap_or_else(|| model.to_string()),
                 wav_path.display(),
                 output_base.display(),
                 e
@@ -777,6 +921,53 @@ fn local_temp_dir() -> PathBuf {
     base.join("violation-detector").join("temp")
 }
 
+fn resolve_asr_engine(db: &DbState) -> AsrEngine {
+    let raw = db
+        .conn
+        .lock()
+        .ok()
+        .and_then(|conn| get_app_setting(&conn, SETTINGS_KEY).ok().flatten());
+    let Some(text) = raw else {
+        return AsrEngine::WhisperCli;
+    };
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return AsrEngine::WhisperCli,
+    };
+    match value
+        .get("asrEngine")
+        .and_then(|v| v.as_str())
+        .unwrap_or("whisper-cli")
+    {
+        "faster-whisper" => AsrEngine::FasterWhisper,
+        _ => AsrEngine::WhisperCli,
+    }
+}
+
+fn resolve_throughput_preset(db: &DbState) -> ThroughputPreset {
+    let raw = db
+        .conn
+        .lock()
+        .ok()
+        .and_then(|conn| get_app_setting(&conn, SETTINGS_KEY).ok().flatten());
+    let Some(text) = raw else {
+        return ThroughputPreset::Balanced;
+    };
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return ThroughputPreset::Balanced,
+    };
+    match value
+        .get("throughputPreset")
+        .and_then(|v| v.as_str())
+        .unwrap_or("balanced")
+    {
+        "stable" => ThroughputPreset::Stable,
+        "turbo" => ThroughputPreset::Turbo,
+        _ => ThroughputPreset::Balanced,
+    }
+}
+
 fn resolve_whisper_runtime_path() -> (PathBuf, &'static str) {
     let cuda_path = resolve_resource_path("cuda_dlls/whisper-cli-cuda.exe");
     if has_nvidia_gpu() && cuda_path.exists() {
@@ -868,6 +1059,35 @@ fn backend_from_text(backend: &str) -> whisper::Backend {
     }
 }
 
+async fn transcribe_with_engine(
+    engine: AsrEngine,
+    model: &str,
+    whisper_path: &Path,
+    model_path: Option<&Path>,
+    audio_wav: &Path,
+    output_base: &Path,
+    backend_hint: Option<whisper::Backend>,
+    cancel_token: Option<&CancellationToken>,
+) -> anyhow::Result<whisper::TranscribeResult> {
+    match engine {
+        AsrEngine::WhisperCli => {
+            let model_path = model_path.ok_or_else(|| anyhow::anyhow!("MODEL_NOT_FOUND"))?;
+            whisper::transcribe(
+                whisper_path,
+                model_path,
+                audio_wav,
+                output_base,
+                backend_hint,
+                cancel_token,
+            )
+            .await
+        }
+        AsrEngine::FasterWhisper => {
+            faster_whisper::transcribe(model, audio_wav, backend_hint, cancel_token).await
+        }
+    }
+}
+
 async fn resolve_backend_with_cache(
     db: &DbState,
     model_name: &str,
@@ -930,10 +1150,20 @@ fn map_error_code(msg: &str) -> (String, String) {
         ("WHISPER_OUTPUT_MISSING".into(), msg.into())
     } else if msg.contains("WHISPER_OUTPUT_READ_FAILED") {
         ("WHISPER_OUTPUT_READ_FAILED".into(), msg.into())
+    } else if msg.contains("WHISPER_LAUNCH_FAILED") {
+        ("WHISPER_LAUNCH_FAILED".into(), msg.into())
     } else if msg.contains("WHISPER_STAGE_FAILED") {
         ("WHISPER_STAGE_FAILED".into(), msg.into())
     } else if msg.contains("WHISPER_PARSE_ERROR") {
         ("WHISPER_PARSE_ERROR".into(), msg.into())
+    } else if msg.contains("FASTER_WHISPER_TIMEOUT") {
+        ("FASTER_WHISPER_TIMEOUT".into(), msg.into())
+    } else if msg.contains("FASTER_WHISPER_LAUNCH_FAILED") {
+        ("FASTER_WHISPER_LAUNCH_FAILED".into(), msg.into())
+    } else if msg.contains("FASTER_WHISPER_ASR_FAILED") {
+        ("FASTER_WHISPER_ASR_FAILED".into(), msg.into())
+    } else if msg.contains("FASTER_WHISPER_PARSE_ERROR") {
+        ("FASTER_WHISPER_PARSE_ERROR".into(), msg.into())
     } else if msg.contains("WORD_LIB_INVALID") {
         ("WORD_LIB_INVALID".into(), msg.into())
     } else if msg.contains("WORD_LIB_UNAVAILABLE") {

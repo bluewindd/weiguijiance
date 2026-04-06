@@ -33,6 +33,7 @@
       "resources/t2s_table.txt",
       "resources/*.dll",
       "resources/cuda_dlls/*",
+      "resources/python_runtime/**/*",
       "resources/models/*"
     ],
     "windows": {

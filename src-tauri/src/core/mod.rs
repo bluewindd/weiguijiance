@@ -1,3 +1,4 @@
+pub mod faster_whisper;
 pub mod ffmpeg;
 pub mod model_manager;
 pub mod task_queue;

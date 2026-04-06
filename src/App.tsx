@@ -57,6 +57,8 @@ const ACCEPTED_EXTS = new Set(["mp4", "mov", "avi", "mkv", "mp3", "wav"]);
 const DEFAULT_SETTINGS: AppSettings = {
   defaultModel: "small",
   defaultMode: "detect",
+  asrEngine: "whisper-cli",
+  throughputPreset: "balanced",
   autoCheckUpdate: true,
   skippedUpdateVersion: null,
   pathBatchInput: "",
@@ -216,6 +218,11 @@ export default function App() {
       const normalized: AppSettings = {
         defaultModel: loaded.defaultModel === "large-v3-turbo" ? "large-v3-turbo" : "small",
         defaultMode: loaded.defaultMode === "transcribe" ? "transcribe" : "detect",
+        asrEngine: loaded.asrEngine === "faster-whisper" ? "faster-whisper" : "whisper-cli",
+        throughputPreset:
+          loaded.throughputPreset === "stable" || loaded.throughputPreset === "turbo"
+            ? loaded.throughputPreset
+            : "balanced",
         autoCheckUpdate: loaded.autoCheckUpdate !== false,
         skippedUpdateVersion: loaded.skippedUpdateVersion ?? null,
         pathBatchInput: loaded.pathBatchInput ?? "",
@@ -894,6 +901,7 @@ export default function App() {
         <WorkspaceUploadPanel
           dragOver={dragOver}
           model={model}
+          asrEngine={appSettings.asrEngine}
           taskMode={taskMode}
           submitting={submitting}
           files={files}
