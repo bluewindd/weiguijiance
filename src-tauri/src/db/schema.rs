@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   model         TEXT,
   word_lib_ver  TEXT,
   violation_cnt INTEGER DEFAULT 0,
+  max_violation_severity INTEGER DEFAULT 0,
   created_at    TEXT NOT NULL,
   updated_at    TEXT NOT NULL,
   finished_at   TEXT,
@@ -125,6 +126,7 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA_SQL)?;
     ensure_table_column(conn, "tasks", "archived_at", "TEXT")?;
     ensure_table_column(conn, "tasks", "archive_reason", "TEXT")?;
+    ensure_table_column(conn, "tasks", "max_violation_severity", "INTEGER DEFAULT 0")?;
     ensure_table_column(conn, "violations", "severity", "INTEGER")?;
     Ok(())
 }

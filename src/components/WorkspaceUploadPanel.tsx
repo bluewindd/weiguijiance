@@ -9,14 +9,15 @@ type WorkspaceUploadPanelProps = {
   onDragOverChange: (value: boolean) => void;
   onDropHint: () => void;
   onPickFiles: () => void;
-  onModelChange: (value: "small" | "large-v3-turbo") => void;
-  onTaskModeChange: (value: "detect" | "transcribe") => void;
   onStart: () => void;
   pathBatchInput: string;
+  pathScanRecursive: boolean;
   scanningPaths: boolean;
   scanWarnings: string[];
   onPathBatchInputChange: (value: string) => void;
+  onPathScanRecursiveChange: (value: boolean) => void;
   onScanPathBatch: () => void;
+  onOpenSettings: () => void;
   formatSize: (bytes: number) => string;
 };
 
@@ -29,14 +30,15 @@ export function WorkspaceUploadPanel({
   onDragOverChange,
   onDropHint,
   onPickFiles,
-  onModelChange,
-  onTaskModeChange,
   onStart,
   pathBatchInput,
+  pathScanRecursive,
   scanningPaths,
   scanWarnings,
   onPathBatchInputChange,
+  onPathScanRecursiveChange,
   onScanPathBatch,
+  onOpenSettings,
   formatSize,
 }: WorkspaceUploadPanelProps) {
   return (
@@ -59,14 +61,12 @@ export function WorkspaceUploadPanel({
         <button type="button" onClick={onPickFiles}>
           选择文件
         </button>
-        <select value={model} onChange={(e) => onModelChange(e.target.value as "small" | "large-v3-turbo")}>
-          <option value="small">small（推荐·速度优先）</option>
-          <option value="large-v3-turbo">large-v3-turbo（高精度·较慢）</option>
-        </select>
-        <select value={taskMode} onChange={(e) => onTaskModeChange(e.target.value as "detect" | "transcribe")}>
-          <option value="detect">违规检测</option>
-          <option value="transcribe">仅转写</option>
-        </select>
+        <span className="muted">
+          当前模型：{model} ｜ 当前模式：{taskMode === "detect" ? "违规检测" : "仅转写"}
+        </span>
+        <button type="button" onClick={onOpenSettings}>
+          去设置修改
+        </button>
         <button type="button" onClick={onStart} disabled={submitting || files.length === 0}>
           {submitting ? "提交中..." : taskMode === "transcribe" ? "开始转写" : "开始检测"}
         </button>
@@ -93,6 +93,14 @@ export function WorkspaceUploadPanel({
           onChange={(e) => onPathBatchInputChange(e.target.value)}
         />
         <div className="panel-actions">
+          <label className="archived-switch">
+            <input
+              type="checkbox"
+              checked={pathScanRecursive}
+              onChange={(e) => onPathScanRecursiveChange(e.target.checked)}
+            />
+            递归扫描子目录
+          </label>
           <button type="button" onClick={onScanPathBatch} disabled={scanningPaths}>
             {scanningPaths ? "扫描中..." : "扫描路径并导入"}
           </button>

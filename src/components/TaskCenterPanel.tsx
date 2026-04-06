@@ -6,6 +6,7 @@ type TaskCenterPanelProps = {
   selectedTaskIds: Set<string>;
   includeArchived: boolean;
   statusFilter: "all" | TaskStatus;
+  severityFilter: "all" | "s2" | "s3" | "s5";
   keyword: string;
   expandedViolations: Record<string, boolean>;
   violationMap: Record<string, Violation[]>;
@@ -23,6 +24,7 @@ type TaskCenterPanelProps = {
   onArchiveVisibleTerminal: () => void;
   onRestoreArchived: () => void;
   onStatusFilterChange: (status: "all" | TaskStatus) => void;
+  onSeverityFilterChange: (severity: "all" | "s2" | "s3" | "s5") => void;
   onKeywordChange: (keyword: string) => void;
   onIncludeArchivedChange: (value: boolean) => void;
   onToggleSelectTask: (taskId: string) => void;
@@ -41,6 +43,7 @@ export function TaskCenterPanel({
   selectedTaskIds,
   includeArchived,
   statusFilter,
+  severityFilter,
   keyword,
   expandedViolations,
   violationMap,
@@ -58,6 +61,7 @@ export function TaskCenterPanel({
   onArchiveVisibleTerminal,
   onRestoreArchived,
   onStatusFilterChange,
+  onSeverityFilterChange,
   onKeywordChange,
   onIncludeArchivedChange,
   onToggleSelectTask,
@@ -117,6 +121,15 @@ export function TaskCenterPanel({
           <option value="failed">失败</option>
           <option value="canceled">已取消</option>
         </select>
+        <select
+          value={severityFilter}
+          onChange={(e) => onSeverityFilterChange(e.target.value as "all" | "s2" | "s3" | "s5")}
+        >
+          <option value="all">全部等级</option>
+          <option value="s2">S2及以上</option>
+          <option value="s3">S3及以上</option>
+          <option value="s5">仅S5严重</option>
+        </select>
         <input className="task-search" value={keyword} placeholder="按文件名搜索" onChange={(e) => onKeywordChange(e.target.value)} />
         <label className="archived-switch">
           <input type="checkbox" checked={includeArchived} onChange={(e) => onIncludeArchivedChange(e.target.checked)} />
@@ -139,6 +152,11 @@ export function TaskCenterPanel({
                     <span className={`badge badge-${task.status}`}>{statusLabel(task.status)}</span>
                     {task.archivedAt && <span className="badge badge-archived">历史</span>}
                     <span className="violation-count">违规词: {task.violationCnt ?? 0}</span>
+                    {(task.maxViolationSeverity ?? 0) > 0 && (
+                      <span className={`sev-badge sev-${severityClass(task.maxViolationSeverity)}`}>
+                        最高: {severityLabel(task.maxViolationSeverity)}
+                      </span>
+                    )}
                   </div>
 
                   {task.status === "running" ? (

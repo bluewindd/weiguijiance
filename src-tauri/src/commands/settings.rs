@@ -11,6 +11,8 @@ pub struct AppSettings {
     pub default_mode: String,
     pub auto_check_update: bool,
     pub skipped_update_version: Option<String>,
+    pub path_batch_input: Option<String>,
+    pub path_scan_recursive: Option<bool>,
 }
 
 impl Default for AppSettings {
@@ -20,6 +22,8 @@ impl Default for AppSettings {
             default_mode: "detect".into(),
             auto_check_update: true,
             skipped_update_version: None,
+            path_batch_input: Some(String::new()),
+            path_scan_recursive: Some(true),
         }
     }
 }
@@ -72,10 +76,14 @@ fn sanitize_settings(input: AppSettings) -> AppSettings {
                 Some(trimmed)
             }
         });
+    let path_batch_input = input.path_batch_input.map(|v| v.trim().to_string());
+    let path_scan_recursive = Some(input.path_scan_recursive.unwrap_or(true));
     AppSettings {
         default_model,
         default_mode,
         auto_check_update: input.auto_check_update,
         skipped_update_version,
+        path_batch_input,
+        path_scan_recursive,
     }
 }

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use chrono::Utc;
-use rusqlite::{params, types::Value, Connection};
+use rusqlite::{params, types::Value, Connection, OptionalExtension};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -15,6 +15,7 @@ pub struct TaskRow {
     pub error_code: Option<String>,
     pub error_msg: Option<String>,
     pub violation_cnt: i64,
+    pub max_violation_severity: i64,
     pub retry_count: i64,
     pub created_at: String,
     pub model: Option<String>,
@@ -26,6 +27,7 @@ pub struct TaskRow {
 pub struct TaskListQuery {
     pub statuses: Vec<String>,
     pub keyword: Option<String>,
+    pub severity_min: Option<i64>,
     pub include_archived: bool,
     pub limit: u32,
     pub offset: u32,
@@ -36,6 +38,7 @@ impl Default for TaskListQuery {
         Self {
             statuses: Vec::new(),
             keyword: None,
+            severity_min: None,
             include_archived: false,
             limit: 50,
             offset: 0,
@@ -146,10 +149,35 @@ pub struct RecoverableTask {
     pub status: String,
 }
 
-pub fn insert_tasks(conn: &Connection, file_paths: &[String], model: &str) -> Result<Vec<String>> {
+#[derive(Debug, Clone)]
+pub struct SubmitInsertResult {
+    pub task_ids: Vec<String>,
+    pub queued_ids: Vec<String>,
+    pub reused_ids: Vec<String>,
+    pub pending_existing_ids: Vec<String>,
+}
+
+pub fn insert_or_reuse_tasks(conn: &Connection, file_paths: &[String], model: &str) -> Result<SubmitInsertResult> {
     let now = Utc::now().to_rfc3339();
-    let mut ids = Vec::with_capacity(file_paths.len());
+    let mut result = SubmitInsertResult {
+        task_ids: Vec::with_capacity(file_paths.len()),
+        queued_ids: Vec::new(),
+        reused_ids: Vec::new(),
+        pending_existing_ids: Vec::new(),
+    };
     for file_path in file_paths {
+        if let Some(existing_id) = find_pending_task(conn, file_path, model)? {
+            result.task_ids.push(existing_id.clone());
+            result.pending_existing_ids.push(existing_id);
+            continue;
+        }
+        if let Some(source_id) = find_reusable_succeeded_task(conn, file_path, model)? {
+            let new_id = clone_task_outputs_as_succeeded(conn, &source_id, file_path, model, &now)?;
+            result.task_ids.push(new_id.clone());
+            result.reused_ids.push(new_id);
+            continue;
+        }
+
         let id = Uuid::new_v4().to_string();
         let file_name = std::path::Path::new(file_path)
             .file_name()
@@ -162,14 +190,102 @@ pub fn insert_tasks(conn: &Connection, file_paths: &[String], model: &str) -> Re
              ) VALUES (?1, ?2, ?3, 'queued', ?4, 0, ?5, ?5, 0)",
             params![id, file_path, file_name, model, now],
         )?;
-        ids.push(id);
+        result.task_ids.push(id.clone());
+        result.queued_ids.push(id);
     }
-    Ok(ids)
+    Ok(result)
+}
+
+fn find_pending_task(conn: &Connection, file_path: &str, model: &str) -> Result<Option<String>> {
+    let id = conn
+        .query_row(
+            "SELECT id FROM tasks
+             WHERE file_path=?1 AND model=?2 AND archived_at IS NULL
+               AND status IN ('queued','running')
+             ORDER BY created_at DESC
+             LIMIT 1",
+            params![file_path, model],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    Ok(id)
+}
+
+fn find_reusable_succeeded_task(conn: &Connection, file_path: &str, model: &str) -> Result<Option<String>> {
+    let id = conn
+        .query_row(
+            "SELECT id FROM tasks
+             WHERE file_path=?1 AND model=?2 AND status='succeeded'
+             ORDER BY created_at DESC
+             LIMIT 1",
+            params![file_path, model],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    Ok(id)
+}
+
+fn clone_task_outputs_as_succeeded(
+    conn: &Connection,
+    source_task_id: &str,
+    file_path: &str,
+    model: &str,
+    now: &str,
+) -> Result<String> {
+    let id = Uuid::new_v4().to_string();
+    let file_name = std::path::Path::new(file_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_path)
+        .to_string();
+
+    conn.execute(
+        "INSERT INTO tasks (
+            id, file_path, file_name, status, phase, backend, model, word_lib_ver,
+            violation_cnt, max_violation_severity, created_at, updated_at, finished_at, retry_count
+         )
+         SELECT
+            ?1, ?2, ?3, 'succeeded', 'done', backend, ?4, word_lib_ver,
+            violation_cnt, COALESCE(max_violation_severity, 0), ?5, ?5, ?5, 0
+         FROM tasks
+         WHERE id = ?6",
+        params![id, file_path, file_name, model, now, source_task_id],
+    )?;
+
+    conn.execute(
+        "INSERT INTO transcripts (task_id, seg_index, start_ms, end_ms, text)
+         SELECT ?1, seg_index, start_ms, end_ms, text
+         FROM transcripts
+         WHERE task_id = ?2
+         ORDER BY seg_index ASC",
+        params![id, source_task_id],
+    )?;
+
+    conn.execute(
+        "INSERT INTO violations (task_id, word, category, severity, context, start_ms, end_ms, seg_index)
+         SELECT ?1, word, category, severity, context, start_ms, end_ms, seg_index
+         FROM violations
+         WHERE task_id = ?2
+         ORDER BY id ASC",
+        params![id, source_task_id],
+    )?;
+
+    conn.execute(
+        "INSERT INTO task_logs (task_id, phase, level, message, timestamp)
+         VALUES (?1, 'reuse', 'info', ?2, ?3)",
+        params![
+            id,
+            format!("reused results from task {}", source_task_id),
+            now
+        ],
+    )?;
+
+    Ok(id)
 }
 
 pub fn list_tasks(conn: &Connection, query: &TaskListQuery) -> Result<Vec<TaskRow>> {
     let mut sql = String::from(
-        "SELECT id, file_name, file_path, status, phase, error_code, error_msg, violation_cnt, retry_count, created_at, model, archived_at, archive_reason
+        "SELECT id, file_name, file_path, status, phase, error_code, error_msg, violation_cnt, COALESCE(max_violation_severity,0), retry_count, created_at, model, archived_at, archive_reason
          FROM tasks
          WHERE 1 = 1",
     );
@@ -191,11 +307,12 @@ pub fn list_tasks(conn: &Connection, query: &TaskListQuery) -> Result<Vec<TaskRo
                 error_code: r.get(5)?,
                 error_msg: r.get(6)?,
                 violation_cnt: r.get(7)?,
-                retry_count: r.get(8)?,
-                created_at: r.get(9)?,
-                model: r.get(10)?,
-                archived_at: r.get(11)?,
-                archive_reason: r.get(12)?,
+                max_violation_severity: r.get(8)?,
+                retry_count: r.get(9)?,
+                created_at: r.get(10)?,
+                model: r.get(11)?,
+                archived_at: r.get(12)?,
+                archive_reason: r.get(13)?,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -231,6 +348,11 @@ fn append_task_filters(sql: &mut String, params: &mut Vec<Value>, query: &TaskLi
         sql.push_str(" AND (file_name LIKE ? OR file_path LIKE ?)");
         params.push(Value::Text(like.clone()));
         params.push(Value::Text(like));
+    }
+
+    if let Some(min_severity) = query.severity_min.filter(|v| *v > 0) {
+        sql.push_str(" AND COALESCE(max_violation_severity, 0) >= ?");
+        params.push(Value::Integer(min_severity));
     }
 }
 
@@ -293,16 +415,17 @@ pub fn mark_task_success(
     conn: &Connection,
     task_id: &str,
     violation_cnt: i64,
+    max_violation_severity: i64,
     backend: &str,
     word_lib_ver: &str,
 ) -> Result<()> {
     let now = Utc::now().to_rfc3339();
     conn.execute(
         "UPDATE tasks
-         SET status='succeeded', phase='done', violation_cnt=?1, backend=?2, word_lib_ver=?3,
-             error_code=NULL, error_msg=NULL, updated_at=?4, finished_at=?4
-         WHERE id=?5",
-        params![violation_cnt, backend, word_lib_ver, now, task_id],
+         SET status='succeeded', phase='done', violation_cnt=?1, max_violation_severity=?2, backend=?3, word_lib_ver=?4,
+             error_code=NULL, error_msg=NULL, updated_at=?5, finished_at=?5
+         WHERE id=?6",
+        params![violation_cnt, max_violation_severity, backend, word_lib_ver, now, task_id],
     )?;
     Ok(())
 }

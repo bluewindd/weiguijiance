@@ -46,13 +46,23 @@ type PickedFileInfo = {
   size: number;
 };
 
+type SubmitTasksResult = {
+  taskIds: string[];
+  queuedCount: number;
+  reusedCount: number;
+  pendingExistingCount: number;
+};
+
 const ACCEPTED_EXTS = new Set(["mp4", "mov", "avi", "mkv", "mp3", "wav"]);
 const DEFAULT_SETTINGS: AppSettings = {
   defaultModel: "small",
   defaultMode: "detect",
   autoCheckUpdate: true,
   skippedUpdateVersion: null,
+  pathBatchInput: "",
+  pathScanRecursive: true,
 };
+const PENDING_UPDATE_TARGET_KEY = "vd_pending_update_target";
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -75,6 +85,19 @@ function statusLabel(status: TaskStatus): string {
       return "已取消";
     default:
       return status;
+  }
+}
+
+function severityFilterToMin(filter: "all" | "s2" | "s3" | "s5"): number | undefined {
+  switch (filter) {
+    case "s2":
+      return 2;
+    case "s3":
+      return 3;
+    case "s5":
+      return 5;
+    default:
+      return undefined;
   }
 }
 
@@ -108,6 +131,7 @@ export default function App() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [totalTasks, setTotalTasks] = useState(0);
   const [statusFilter, setStatusFilter] = useState<"all" | TaskStatus>("all");
+  const [severityFilter, setSeverityFilter] = useState<"all" | "s2" | "s3" | "s5">("all");
   const [keyword, setKeyword] = useState("");
   const [includeArchived, setIncludeArchived] = useState(false);
   const [perfMetrics, setPerfMetrics] = useState<TaskPerfMetric[]>([]);
@@ -138,12 +162,14 @@ export default function App() {
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateError, setUpdateError] = useState("");
   const [pathBatchInput, setPathBatchInput] = useState("");
+  const [pathScanRecursive, setPathScanRecursive] = useState(true);
   const [scanningPathBatch, setScanningPathBatch] = useState(false);
   const [scanWarnings, setScanWarnings] = useState<string[]>([]);
 
   const errorTimerRef = useRef<number | null>(null);
   const infoTimerRef = useRef<number | null>(null);
   const statusFilterRef = useRef(statusFilter);
+  const severityFilterRef = useRef(severityFilter);
   const keywordRef = useRef(keyword);
   const includeArchivedRef = useRef(includeArchived);
   const filtersReadyRef = useRef(false);
@@ -192,15 +218,21 @@ export default function App() {
         defaultMode: loaded.defaultMode === "transcribe" ? "transcribe" : "detect",
         autoCheckUpdate: loaded.autoCheckUpdate !== false,
         skippedUpdateVersion: loaded.skippedUpdateVersion ?? null,
+        pathBatchInput: loaded.pathBatchInput ?? "",
+        pathScanRecursive: loaded.pathScanRecursive !== false,
       };
       setAppSettings(normalized);
       setPendingSettings(normalized);
       setModel(normalized.defaultModel);
       setTaskMode(normalized.defaultMode);
+      setPathBatchInput(normalized.pathBatchInput ?? "");
+      setPathScanRecursive(normalized.pathScanRecursive !== false);
       return normalized;
     } catch {
       setAppSettings(DEFAULT_SETTINGS);
       setPendingSettings(DEFAULT_SETTINGS);
+      setPathBatchInput(DEFAULT_SETTINGS.pathBatchInput ?? "");
+      setPathScanRecursive(DEFAULT_SETTINGS.pathScanRecursive !== false);
       return DEFAULT_SETTINGS;
     }
   };
@@ -211,6 +243,8 @@ export default function App() {
     setPendingSettings(saved);
     setModel(saved.defaultModel);
     setTaskMode(saved.defaultMode);
+    setPathBatchInput(saved.pathBatchInput ?? "");
+    setPathScanRecursive(saved.pathScanRecursive !== false);
     return saved;
   };
 
@@ -219,6 +253,11 @@ export default function App() {
       setUpdateChecking(true);
       setUpdateError("");
       const update = await invoke<SharedUpdateInfo>("check_shared_update");
+      const pendingTarget = window.localStorage.getItem(PENDING_UPDATE_TARGET_KEY);
+      if (pendingTarget && update.currentVersion === pendingTarget) {
+        window.localStorage.removeItem(PENDING_UPDATE_TARGET_KEY);
+        showInfo(`升级完成，当前版本 ${pendingTarget}`);
+      }
       if (!update.hasUpdate) {
         setUpdateInfo(update);
         if (!opts?.silent) showInfo("当前已是最新版本");
@@ -273,6 +312,7 @@ export default function App() {
         offset: 0,
         statuses: status === "all" ? undefined : [status],
         keyword: keywordRef.current.trim() || undefined,
+        severityMin: severityFilterToMin(severityFilterRef.current),
         includeArchived: includeArchivedRef.current,
       });
       if (requestId !== tasksRequestIdRef.current) return;
@@ -314,6 +354,12 @@ export default function App() {
     if (!filtersReadyRef.current) return;
     void refreshTasks();
   }, [statusFilter]);
+
+  useEffect(() => {
+    severityFilterRef.current = severityFilter;
+    if (!filtersReadyRef.current) return;
+    void refreshTasks();
+  }, [severityFilter]);
 
   useEffect(() => {
     includeArchivedRef.current = includeArchived;
@@ -483,9 +529,11 @@ export default function App() {
     }
     setSubmitting(true);
     try {
-      await invoke<string[]>("submit_tasks", { filePaths: paths, model, mode: taskMode });
+      const result = await invoke<SubmitTasksResult>("submit_tasks", { filePaths: paths, model, mode: taskMode });
       setFiles([]);
-      showInfo("任务提交成功");
+      showInfo(
+        `任务处理完成：新排队 ${result.queuedCount}，复用历史 ${result.reusedCount}，已有在途 ${result.pendingExistingCount}`,
+      );
       await refreshTasks();
     } catch (e) {
       showError(String(e));
@@ -515,11 +563,17 @@ export default function App() {
     setScanningPathBatch(true);
     setScanWarnings([]);
     try {
-      const result = await invoke<ScanMediaResult>("scan_media_paths", { paths });
+      const result = await invoke<ScanMediaResult>("scan_media_paths", { paths, recursive: pathScanRecursive });
       if (result.files.length > 0) {
         addFileInfos(result.files);
       }
       setScanWarnings(result.warnings ?? []);
+      const snapshot: AppSettings = {
+        ...appSettings,
+        pathBatchInput,
+        pathScanRecursive,
+      };
+      void persistAppSettings(snapshot);
       if (result.files.length === 0 && (result.warnings?.length ?? 0) === 0) {
         showInfo("扫描完成，但未发现可导入的媒体文件");
       } else {
@@ -593,6 +647,15 @@ export default function App() {
     await handleExport(ids);
   };
 
+  const handleExportVisible = async () => {
+    const ids = visibleTasks.map((t) => t.id);
+    if (ids.length === 0) {
+      showInfo("当前筛选结果为空，无法导出");
+      return;
+    }
+    await handleExport(ids);
+  };
+
   const handleRetrySelected = async () => {
     const retryTargets = visibleTasks.filter(
       (t) => selectedTaskIds.has(t.id) && (t.status === "failed" || t.status === "canceled"),
@@ -628,9 +691,24 @@ export default function App() {
     }
   };
 
+  const handlePathBatchInputChange = (value: string) => {
+    setPathBatchInput(value);
+    setPendingSettings((prev) => ({ ...prev, pathBatchInput: value }));
+  };
+
+  const handlePathScanRecursiveChange = (value: boolean) => {
+    setPathScanRecursive(value);
+    setPendingSettings((prev) => ({ ...prev, pathScanRecursive: value }));
+  };
+
   const handleSaveSettings = async () => {
     try {
-      const saved = await persistAppSettings(pendingSettings);
+      const payload: AppSettings = {
+        ...pendingSettings,
+        pathBatchInput,
+        pathScanRecursive,
+      };
+      const saved = await persistAppSettings(payload);
       showInfo("设置已保存");
       if (saved.autoCheckUpdate) {
         await runUpdateCheck({ silent: true, skipVersion: saved.skippedUpdateVersion ?? null });
@@ -648,6 +726,9 @@ export default function App() {
       return;
     }
     try {
+      if (updateInfo.targetVersion) {
+        window.localStorage.setItem(PENDING_UPDATE_TARGET_KEY, updateInfo.targetVersion);
+      }
       await invoke("install_shared_update", { installerPath: updateInfo.installerPath });
       showInfo("正在安装更新，程序即将自动退出");
     } catch (e) {
@@ -819,14 +900,15 @@ export default function App() {
           onDragOverChange={setDragOver}
           onDropHint={() => showInfo("请直接把文件拖到窗口内，或使用“选择文件”按钮")}
           onPickFiles={() => void handlePickFiles()}
-          onModelChange={setModel}
-          onTaskModeChange={setTaskMode}
           onStart={() => void handleStartDetect()}
           pathBatchInput={pathBatchInput}
+          pathScanRecursive={pathScanRecursive}
           scanningPaths={scanningPathBatch}
           scanWarnings={scanWarnings}
-          onPathBatchInputChange={setPathBatchInput}
+          onPathBatchInputChange={handlePathBatchInputChange}
+          onPathScanRecursiveChange={handlePathScanRecursiveChange}
           onScanPathBatch={() => void handleScanPathBatch()}
+          onOpenSettings={() => setSettingsOpen(true)}
           formatSize={formatSize}
         />
       )}
@@ -838,6 +920,7 @@ export default function App() {
           selectedTaskIds={selectedTaskIds}
           includeArchived={includeArchived}
           statusFilter={statusFilter}
+          severityFilter={severityFilter}
           keyword={keyword}
           expandedViolations={expandedViolations}
           violationMap={violationMap}
@@ -855,6 +938,7 @@ export default function App() {
           onArchiveVisibleTerminal={() => void handleArchiveVisibleTerminal()}
           onRestoreArchived={() => void handleRestoreArchived()}
           onStatusFilterChange={setStatusFilter}
+          onSeverityFilterChange={setSeverityFilter}
           onKeywordChange={setKeyword}
           onIncludeArchivedChange={setIncludeArchived}
           onToggleSelectTask={toggleSelectTask}
@@ -896,8 +980,8 @@ export default function App() {
         <span>已选任务: {selectedTaskIds.size}</span>
         <span>队列中: {counts.queued}</span>
         <span>已完成: {counts.done}</span>
-        <button type="button" onClick={() => void handleExport(Array.from(selectedTaskIds))}>
-          导出
+        <button type="button" onClick={() => void handleExportVisible()}>
+          导出当前筛选
         </button>
       </footer>
 

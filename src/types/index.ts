@@ -13,6 +13,7 @@ export interface Task {
   filePath: string;
   status: TaskStatus;
   violationCnt: number;
+  maxViolationSeverity?: number;
   retryCount: number;
   createdAt: string;
   model?: string;
@@ -99,4 +100,6 @@ export interface AppSettings {
   defaultMode: "detect" | "transcribe";
   autoCheckUpdate: boolean;
   skippedUpdateVersion?: string | null;
+  pathBatchInput?: string;
+  pathScanRecursive?: boolean;
 }

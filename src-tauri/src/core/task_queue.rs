@@ -601,6 +601,11 @@ async fn run_single_attempt(
             seg_index: h.seg_index as i64,
         })
         .collect::<Vec<_>>();
+    let max_violation_severity = hits
+        .iter()
+        .map(|h| h.severity.unwrap_or(1))
+        .max()
+        .unwrap_or(0);
     let audio_ms = segments
         .last()
         .map(|seg| seg.offsets.to.max(0))
@@ -625,7 +630,14 @@ async fn run_single_attempt(
             )?;
         }
         let asr_backend_text = backend_to_text(asr_backend);
-        mark_task_success(&conn, task_id, hits.len() as i64, asr_backend_text, &word_lib_version)?;
+        mark_task_success(
+            &conn,
+            task_id,
+            hits.len() as i64,
+            max_violation_severity,
+            asr_backend_text,
+            &word_lib_version,
+        )?;
         insert_task_log(
             &conn,
             task_id,

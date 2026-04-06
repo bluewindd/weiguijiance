@@ -1,8 +1,8 @@
 use crate::db::queries::{
     archive_all_terminal_tasks, archive_tasks as archive_tasks_rows, archive_terminal_tasks_over_limit, count_tasks,
-    get_task_detail, insert_tasks, list_task_perf_metrics, list_tasks, list_transcripts, list_violations,
-    reset_task_for_retry, restore_all_archived_tasks, TaskListQuery, TaskPerfMetricRow, TaskRow, TranscriptRow,
-    ViolationRow,
+    get_task_detail, insert_or_reuse_tasks, list_task_perf_metrics, list_tasks, list_transcripts, list_violations,
+    reset_task_for_retry, restore_all_archived_tasks, SubmitInsertResult, TaskListQuery, TaskPerfMetricRow, TaskRow,
+    TranscriptRow, ViolationRow,
 };
 use crate::core::task_queue::{QueueTask, TaskQueueState};
 use crate::db::DbState;
@@ -39,6 +39,15 @@ pub struct AffectResult {
     pub affected: i64,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitTasksResult {
+    pub task_ids: Vec<String>,
+    pub queued_count: usize,
+    pub reused_count: usize,
+    pub pending_existing_count: usize,
+}
+
 #[tauri::command]
 pub async fn submit_tasks(
     db_state: State<'_, DbState>,
@@ -46,9 +55,14 @@ pub async fn submit_tasks(
     file_paths: Vec<String>,
     model: String,
     mode: Option<String>,
-) -> Result<Vec<String>, String> {
+) -> Result<SubmitTasksResult, String> {
     if file_paths.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SubmitTasksResult {
+            task_ids: Vec::new(),
+            queued_count: 0,
+            reused_count: 0,
+            pending_existing_count: 0,
+        });
     }
     for p in &file_paths {
         if !is_supported_media(p) {
@@ -62,24 +76,28 @@ pub async fn submit_tasks(
         model.clone()
     };
 
-    let task_ids = {
+    let inserted: SubmitInsertResult = {
         let conn = db_state
             .conn
             .lock()
             .map_err(|e| format!("DB_WRITE_FAILED: {}", e))?;
-        let ids = insert_tasks(&conn, &file_paths, &model_for_task).map_err(|e| e.to_string())?;
+        let inserted = insert_or_reuse_tasks(&conn, &file_paths, &model_for_task).map_err(|e| e.to_string())?;
         let _ = archive_terminal_tasks_over_limit(&conn, 300);
-        ids
+        inserted
     };
 
-    for (task_id, file_path) in task_ids.iter().zip(file_paths.iter()) {
+    for task_id in &inserted.queued_ids {
         queue_state.enqueue(QueueTask {
             task_id: task_id.clone(),
         })?;
-        let _ = file_path;
     }
 
-    Ok(task_ids)
+    Ok(SubmitTasksResult {
+        task_ids: inserted.task_ids,
+        queued_count: inserted.queued_ids.len(),
+        reused_count: inserted.reused_ids.len(),
+        pending_existing_count: inserted.pending_existing_ids.len(),
+    })
 }
 
 #[tauri::command]
@@ -89,11 +107,13 @@ pub async fn get_tasks(
     offset: Option<u32>,
     statuses: Option<Vec<String>>,
     keyword: Option<String>,
+    severity_min: Option<i64>,
     include_archived: Option<bool>,
 ) -> Result<TaskPage, String> {
     let query = TaskListQuery {
         statuses: statuses.unwrap_or_default(),
         keyword,
+        severity_min,
         include_archived: include_archived.unwrap_or(false),
         limit: limit.unwrap_or(50),
         offset: offset.unwrap_or(0),
@@ -287,12 +307,13 @@ pub async fn pick_media_files() -> Result<Vec<PickedFileInfo>, String> {
 
 #[tauri::command]
 pub async fn inspect_media_paths(paths: Vec<String>) -> Result<Vec<PickedFileInfo>, String> {
-    Ok(scan_media_paths_internal(paths).files)
+    Ok(scan_media_paths_internal(paths, false).files)
 }
 
 #[tauri::command]
-pub async fn scan_media_paths(paths: Vec<String>) -> Result<ScanMediaResult, String> {
-    tauri::async_runtime::spawn_blocking(move || scan_media_paths_internal(paths))
+pub async fn scan_media_paths(paths: Vec<String>, recursive: Option<bool>) -> Result<ScanMediaResult, String> {
+    let recursive = recursive.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || scan_media_paths_internal(paths, recursive))
         .await
         .map_err(|e| format!("SCAN_MEDIA_FAILED: {}", e))
 }
@@ -324,7 +345,7 @@ fn to_file_infos(paths: Vec<String>) -> Vec<PickedFileInfo> {
 
 const MAX_SCAN_WARNINGS: usize = 120;
 
-fn scan_media_paths_internal(paths: Vec<String>) -> ScanMediaResult {
+fn scan_media_paths_internal(paths: Vec<String>, recursive: bool) -> ScanMediaResult {
     let mut result = ScanMediaResult {
         files: Vec::new(),
         warnings: Vec::new(),
@@ -345,14 +366,24 @@ fn scan_media_paths_internal(paths: Vec<String>) -> ScanMediaResult {
             continue;
         }
         if path.is_dir() {
-            scan_dir_recursive(
-                &path,
-                &mut result.files,
-                &mut result.warnings,
-                &mut result.visited_dirs,
-                &mut seen_files,
-                &mut seen_dirs,
-            );
+            if recursive {
+                scan_dir_recursive(
+                    &path,
+                    &mut result.files,
+                    &mut result.warnings,
+                    &mut result.visited_dirs,
+                    &mut seen_files,
+                    &mut seen_dirs,
+                );
+            } else {
+                scan_dir_one_level(
+                    &path,
+                    &mut result.files,
+                    &mut result.warnings,
+                    &mut result.visited_dirs,
+                    &mut seen_files,
+                );
+            }
             continue;
         }
         push_scan_warning(
@@ -362,6 +393,52 @@ fn scan_media_paths_internal(paths: Vec<String>) -> ScanMediaResult {
     }
 
     result
+}
+
+fn scan_dir_one_level(
+    root: &Path,
+    files: &mut Vec<PickedFileInfo>,
+    warnings: &mut Vec<String>,
+    visited_dirs: &mut usize,
+    seen_files: &mut HashSet<String>,
+) {
+    *visited_dirs += 1;
+    let entries = match std::fs::read_dir(root) {
+        Ok(v) => v,
+        Err(e) => {
+            push_scan_warning(
+                warnings,
+                format!("目录无法访问：{} ({})", root.display(), e),
+            );
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(v) => v,
+            Err(e) => {
+                push_scan_warning(
+                    warnings,
+                    format!("读取目录项失败：{} ({})", root.display(), e),
+                );
+                continue;
+            }
+        };
+        let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(v) => v,
+            Err(e) => {
+                push_scan_warning(
+                    warnings,
+                    format!("读取类型失败：{} ({})", path.display(), e),
+                );
+                continue;
+            }
+        };
+        if file_type.is_file() {
+            append_media_file(&path, files, seen_files);
+        }
+    }
 }
 
 fn normalize_source_path(raw: &str) -> Option<String> {
