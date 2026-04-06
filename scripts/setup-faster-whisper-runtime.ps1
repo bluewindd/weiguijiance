@@ -66,4 +66,4 @@ Write-Step "runtime ready: $target"
 Write-Host ""
 Write-Host "Next:" -ForegroundColor Yellow
 Write-Host "1) Build app package (tauri build)." -ForegroundColor Yellow
-Write-Host "2) In app settings set ASR引擎=faster-whisper (实验提速)." -ForegroundColor Yellow
+Write-Host "2) In app settings set ASR engine to faster-whisper." -ForegroundColor Yellow
