@@ -25,6 +25,7 @@ const CPU_LIMIT_PERCENT: f32 = 60.0;
 const MEMORY_LIMIT_PERCENT: f32 = 75.0;
 const GPU_LIMIT_PERCENT: f32 = 70.0;
 const GPU_VRAM_LIMIT_PERCENT: f32 = 75.0;
+const LARGE_V3_MIN_VRAM_MB: u64 = 8 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -74,7 +75,7 @@ impl Default for EdgeAgentConfig {
             node_id: None,
             editor_name: None,
             machine_name: default_machine_name(),
-            preferred_model: "small".into(),
+            preferred_model: "auto".into(),
             heartbeat_interval_sec: DEFAULT_HEARTBEAT_INTERVAL_SEC,
             schedule_window: EdgeScheduleWindow::default(),
             gpu_name_override: None,
@@ -95,6 +96,12 @@ struct EdgeResourceSnapshot {
     running_tasks: u32,
     is_busy: bool,
     in_schedule_window: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    local_gate_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recommended_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_policy_reason: Option<String>,
     collected_at: String,
 }
 
@@ -130,6 +137,8 @@ struct EdgeHeartbeatRequest {
 struct EdgeTaskClaimRequest {
     node_id: String,
     limit: u32,
+    resource: EdgeResourceSnapshot,
+    preferred_model: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -217,8 +226,16 @@ struct TrackedEdgeTask {
     file_size: Option<i64>,
     file_mtime: Option<String>,
     requested_model: Option<String>,
+    local_model: Option<String>,
     last_reported_status: Option<String>,
     result_uploaded: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ModelPolicy {
+    supports_large_v3: bool,
+    preferred_model: String,
+    reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -271,7 +288,7 @@ impl EdgeAgentConfig {
         self.editor_name = trim_optional(self.editor_name);
         self.machine_name = trim_optional(self.machine_name);
         self.gpu_name_override = trim_optional(self.gpu_name_override);
-        self.preferred_model = normalize_or_default(&self.preferred_model, "small");
+        self.preferred_model = normalize_or_default(&self.preferred_model, "auto");
         self.heartbeat_interval_sec = self.heartbeat_interval_sec.max(5);
         self.schedule_window.start = normalize_or_default(&self.schedule_window.start, "19:00");
         self.schedule_window.end = normalize_or_default(&self.schedule_window.end, "09:00");
@@ -407,8 +424,11 @@ async fn run_loop(config_path: PathBuf, background_mode: bool, context: AgentRun
         }
 
         sync_local_task_statuses(&client, &config, &context.db, &mut state).await;
-        if should_claim_more_tasks(&resource) {
-            claim_and_enqueue_tasks(&client, &config, &context, &mut state).await;
+        let gate_reasons = local_claim_block_reasons(&resource);
+        if gate_reasons.is_empty() {
+            claim_and_enqueue_tasks(&client, &config, &resource, &context, &mut state).await;
+        } else {
+            log::info!("edge local claim skipped: {}", gate_reasons.join(","));
         }
 
         state.save(&state_path)?;
@@ -424,9 +444,8 @@ fn build_envelope(config: &EdgeAgentConfig, resource: EdgeResourceSnapshot) -> R
         .or_else(default_machine_name)
         .context("machine name is unavailable")?;
     let ip_address = local_ip_address();
-    let supports_large_v3 = config
-        .supports_large_v3
-        .unwrap_or_else(crate::core::has_nvidia_gpu);
+    let policy = choose_model_policy(config, &resource);
+    let supports_large_v3 = policy.supports_large_v3;
     let gpu_name = config.gpu_name_override.clone().or_else(|| {
         if supports_large_v3 {
             Some("NVIDIA GPU".into())
@@ -442,9 +461,9 @@ fn build_envelope(config: &EdgeAgentConfig, resource: EdgeResourceSnapshot) -> R
         software_version: env!("CARGO_PKG_VERSION").into(),
         agent_version: env!("CARGO_PKG_VERSION").into(),
         gpu_name,
-        gpu_vram_mb: config.gpu_vram_mb_override,
+        gpu_vram_mb: config.gpu_vram_mb_override.or(resource.gpu_vram_total_mb),
         supports_large_v3,
-        preferred_model: config.preferred_model.clone(),
+        preferred_model: policy.preferred_model,
         schedule_window: config.schedule_window.clone(),
         resource: resource.clone(),
     };
@@ -472,12 +491,7 @@ fn collect_resource_snapshot(config: &EdgeAgentConfig, db: &DbState) -> Result<E
     let (cpu_percent, memory_percent) = collect_cpu_memory_metrics();
     let (gpu_percent, gpu_vram_percent, gpu_vram_used_mb, gpu_vram_total_mb) =
         collect_nvidia_metrics(config.gpu_vram_mb_override);
-    let resources_over_limit = exceeds_limit(cpu_percent, CPU_LIMIT_PERCENT)
-        || exceeds_limit(memory_percent, MEMORY_LIMIT_PERCENT)
-        || exceeds_limit(gpu_percent, GPU_LIMIT_PERCENT)
-        || exceeds_limit(gpu_vram_percent, GPU_VRAM_LIMIT_PERCENT);
-
-    Ok(EdgeResourceSnapshot {
+    let mut resource = EdgeResourceSnapshot {
         cpu_percent,
         memory_percent,
         gpu_percent,
@@ -485,28 +499,61 @@ fn collect_resource_snapshot(config: &EdgeAgentConfig, db: &DbState) -> Result<E
         gpu_vram_used_mb,
         gpu_vram_total_mb,
         running_tasks,
-        is_busy: running_tasks > 0 || resources_over_limit,
+        is_busy: false,
         in_schedule_window,
+        local_gate_reasons: Vec::new(),
+        recommended_model: None,
+        model_policy_reason: None,
         collected_at: now,
-    })
+    };
+    resource.local_gate_reasons = local_claim_block_reasons(&resource);
+    resource.is_busy = running_tasks > 0
+        || resource
+            .local_gate_reasons
+            .iter()
+            .any(|reason| reason != "outside_schedule_window");
+    let policy = choose_model_policy(config, &resource);
+    resource.recommended_model = Some(policy.preferred_model);
+    resource.model_policy_reason = Some(policy.reason);
+
+    Ok(resource)
 }
 
 fn should_claim_more_tasks(resource: &EdgeResourceSnapshot) -> bool {
-    resource.in_schedule_window
-        && resource.running_tasks == 0
-        && !exceeds_limit(resource.cpu_percent, CPU_LIMIT_PERCENT)
-        && !exceeds_limit(resource.memory_percent, MEMORY_LIMIT_PERCENT)
-        && !exceeds_limit(resource.gpu_percent, GPU_LIMIT_PERCENT)
-        && !exceeds_limit(resource.gpu_vram_percent, GPU_VRAM_LIMIT_PERCENT)
+    local_claim_block_reasons(resource).is_empty()
+}
+
+fn local_claim_block_reasons(resource: &EdgeResourceSnapshot) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if !resource.in_schedule_window {
+        reasons.push("outside_schedule_window".to_string());
+    }
+    if resource.running_tasks > 0 {
+        reasons.push("running_tasks_present".to_string());
+    }
+    if exceeds_limit(resource.cpu_percent, CPU_LIMIT_PERCENT) {
+        reasons.push("cpu_percent_threshold".to_string());
+    }
+    if exceeds_limit(resource.memory_percent, MEMORY_LIMIT_PERCENT) {
+        reasons.push("memory_percent_threshold".to_string());
+    }
+    if exceeds_limit(resource.gpu_percent, GPU_LIMIT_PERCENT) {
+        reasons.push("gpu_percent_threshold".to_string());
+    }
+    if exceeds_limit(resource.gpu_vram_percent, GPU_VRAM_LIMIT_PERCENT) {
+        reasons.push("gpu_vram_percent_threshold".to_string());
+    }
+    reasons
 }
 
 async fn claim_and_enqueue_tasks(
     client: &Client,
     config: &EdgeAgentConfig,
+    resource: &EdgeResourceSnapshot,
     context: &AgentRuntimeContext,
     state: &mut EdgeAgentState,
 ) {
-    let response = match post_claim(client, config).await {
+    let response = match post_claim(client, config, resource).await {
         Ok(value) => value,
         Err(err) => {
             log::warn!("edge task claim failed: {}", err);
@@ -523,8 +570,10 @@ async fn claim_and_enqueue_tasks(
         return;
     }
 
+    let policy = choose_model_policy(config, resource);
     for task in response.tasks {
-        match ensure_local_claimed_task(&context.db, &task, &config.preferred_model) {
+        let local_model = choose_local_task_model(&task, &policy);
+        match ensure_local_claimed_task(&context.db, &task, &local_model) {
             Ok(inserted) => {
                 if inserted {
                     if let Err(err) = context.queue.enqueue(QueueTask {
@@ -544,11 +593,17 @@ async fn claim_and_enqueue_tasks(
                         file_size: task.file_size,
                         file_mtime: task.file_mtime.clone(),
                         requested_model: task.requested_model.clone(),
+                        local_model: Some(local_model.clone()),
                         last_reported_status: None,
                         result_uploaded: false,
                     },
                 );
-                log::info!("claimed remote task: {}", task.id);
+                log::info!(
+                    "claimed remote task: {} requested_model={:?} local_model={}",
+                    task.id,
+                    task.requested_model,
+                    local_model
+                );
             }
             Err(err) => {
                 log::warn!("persist claimed task failed: {} {}", task.id, err);
@@ -591,6 +646,25 @@ async fn sync_local_task_statuses(
             }
         }
 
+        if center_status == "completed" && !tracked.result_uploaded {
+            match build_result_payload(db, tracked) {
+                Ok(payload) => match post_task_result(client, config, &task_id, &payload).await {
+                    Ok(()) => {
+                        tracked.result_uploaded = true;
+                        tracked.last_reported_status = Some(center_status.to_string());
+                        completed.push(task_id.clone());
+                    }
+                    Err(err) => {
+                        log::warn!("edge task result upload failed: {} {}", task_id, err);
+                    }
+                },
+                Err(err) => {
+                    log::warn!("build task result payload failed: {} {}", task_id, err);
+                }
+            }
+            continue;
+        }
+
         let last_error = format_status_error(&snapshot);
         match post_task_status(client, config, &task_id, center_status, last_error).await {
             Ok(()) => {
@@ -601,23 +675,6 @@ async fn sync_local_task_statuses(
             }
             Err(err) => {
                 log::warn!("edge task status sync failed: {} {}", task_id, err);
-            }
-        }
-
-        if center_status == "completed" && !tracked.result_uploaded {
-            match build_result_payload(db, tracked) {
-                Ok(payload) => match post_task_result(client, config, &task_id, &payload).await {
-                    Ok(()) => {
-                        tracked.result_uploaded = true;
-                        completed.push(task_id.clone());
-                    }
-                    Err(err) => {
-                        log::warn!("edge task result upload failed: {} {}", task_id, err);
-                    }
-                },
-                Err(err) => {
-                    log::warn!("build task result payload failed: {} {}", task_id, err);
-                }
             }
         }
     }
@@ -646,6 +703,92 @@ fn format_status_error(snapshot: &LocalTaskSnapshot) -> Option<String> {
     }
 }
 
+fn choose_model_policy(config: &EdgeAgentConfig, resource: &EdgeResourceSnapshot) -> ModelPolicy {
+    let gpu_name = config
+        .gpu_name_override
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let vram_mb = config.gpu_vram_mb_override.or(resource.gpu_vram_total_mb);
+    let nvidia_available = crate::core::has_nvidia_gpu() || config.gpu_vram_mb_override.is_some();
+    let capable_vram = vram_mb.map(|value| value >= LARGE_V3_MIN_VRAM_MB).unwrap_or(false);
+    let is_1060_6g = gpu_name.contains("1060") || vram_mb.map(|value| value <= 6 * 1024).unwrap_or(false);
+    let auto_supports_large_v3 = nvidia_available && capable_vram && !is_1060_6g;
+    let supports_large_v3 = config.supports_large_v3.unwrap_or(auto_supports_large_v3);
+    let configured = config.preferred_model.trim();
+
+    if supports_large_v3 && is_large_v3_model(configured) {
+        return ModelPolicy {
+            supports_large_v3,
+            preferred_model: normalize_large_v3_model(configured).to_string(),
+            reason: format!("configured_large_v3_allowed_vram_mb={}", vram_mb.unwrap_or(0)),
+        };
+    }
+    if supports_large_v3 && configured.is_empty() {
+        return ModelPolicy {
+            supports_large_v3,
+            preferred_model: "large-v3-turbo".into(),
+            reason: format!("auto_large_v3_allowed_vram_mb={}", vram_mb.unwrap_or(0)),
+        };
+    }
+    if supports_large_v3 && matches!(configured, "auto" | "large-v3") {
+        return ModelPolicy {
+            supports_large_v3,
+            preferred_model: "large-v3-turbo".into(),
+            reason: format!("auto_large_v3_allowed_vram_mb={}", vram_mb.unwrap_or(0)),
+        };
+    }
+
+    let fallback = if configured.eq_ignore_ascii_case("medium") {
+        "medium"
+    } else if configured.eq_ignore_ascii_case("small") || configured.is_empty() || configured.eq_ignore_ascii_case("auto") {
+        "small"
+    } else if is_large_v3_model(configured) {
+        "medium"
+    } else {
+        configured
+    };
+    let reason = if is_1060_6g {
+        format!("large_v3_blocked_1060_or_6g_vram_mb={}", vram_mb.unwrap_or(0))
+    } else if !capable_vram {
+        format!("large_v3_blocked_vram_lt_{}mb_actual={}", LARGE_V3_MIN_VRAM_MB, vram_mb.unwrap_or(0))
+    } else {
+        "configured_non_large_v3".into()
+    };
+
+    ModelPolicy {
+        supports_large_v3,
+        preferred_model: fallback.to_string(),
+        reason,
+    }
+}
+
+fn choose_local_task_model(task: &EdgeClaimTask, policy: &ModelPolicy) -> String {
+    let requested = task.requested_model.as_deref().unwrap_or("").trim();
+    if requested.is_empty() {
+        return policy.preferred_model.clone();
+    }
+    if is_large_v3_model(requested) {
+        if policy.supports_large_v3 {
+            return normalize_large_v3_model(requested).to_string();
+        }
+        return "medium".into();
+    }
+    requested.to_string()
+}
+
+fn is_large_v3_model(model: &str) -> bool {
+    matches!(model.trim(), "large-v3" | "large-v3-turbo")
+}
+
+fn normalize_large_v3_model(model: &str) -> &str {
+    if model.trim() == "large-v3" {
+        "large-v3-turbo"
+    } else {
+        model.trim()
+    }
+}
+
 fn ensure_local_claimed_task(db: &DbState, task: &EdgeClaimTask, default_model: &str) -> Result<bool> {
     let now = chrono::Utc::now().to_rfc3339();
     let file_name = Path::new(&task.video_path)
@@ -653,12 +796,7 @@ fn ensure_local_claimed_task(db: &DbState, task: &EdgeClaimTask, default_model: 
         .and_then(|value| value.to_str())
         .unwrap_or(task.video_path.as_str())
         .to_string();
-    let model = task
-        .requested_model
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or(default_model)
-        .to_string();
+    let model = default_model.to_string();
 
     let conn = db
         .conn
@@ -739,10 +877,15 @@ async fn post_heartbeat(client: &Client, config: &EdgeAgentConfig, envelope: &Ag
     Ok(())
 }
 
-async fn post_claim(client: &Client, config: &EdgeAgentConfig) -> Result<EdgeClaimResponse> {
+async fn post_claim(client: &Client, config: &EdgeAgentConfig, resource: &EdgeResourceSnapshot) -> Result<EdgeClaimResponse> {
     let payload = EdgeTaskClaimRequest {
         node_id: config.effective_node_id(),
         limit: DEFAULT_CLAIM_BATCH_SIZE,
+        resource: resource.clone(),
+        preferred_model: resource
+            .recommended_model
+            .clone()
+            .unwrap_or_else(|| config.preferred_model.clone()),
     };
     let response = client
         .post(format!("{}/api/edge/tasks/claim", config.center_api_base))
@@ -921,7 +1064,7 @@ fn build_result_payload(db: &DbState, tracked: &TrackedEdgeTask) -> Result<EdgeT
         file_mtime,
         file_hash: None,
         detect_time: chrono::Utc::now().to_rfc3339(),
-        model_name: tracked.requested_model.clone(),
+        model_name: tracked.local_model.clone().or_else(|| tracked.requested_model.clone()),
         requested_model: tracked.requested_model.clone(),
         wordlist_version: load_wordlist_version(db, &tracked.task_id)?,
         max_severity,
@@ -1097,9 +1240,10 @@ fn is_in_schedule_window(window: &EdgeScheduleWindow, now: chrono::DateTime<Loca
 #[cfg(test)]
 mod tests {
     use super::{
-        build_result_payload, format_status_error, is_in_schedule_window, map_local_status_to_center_status,
-        normalize_path, should_claim_more_tasks, EdgeAgentConfig, EdgeResourceSnapshot, EdgeScheduleWindow,
-        LocalTaskSnapshot, TrackedEdgeTask, should_start_agent,
+        build_result_payload, choose_local_task_model, choose_model_policy, format_status_error,
+        is_in_schedule_window, map_local_status_to_center_status, normalize_path, should_claim_more_tasks,
+        EdgeAgentConfig, EdgeClaimTask, EdgeResourceSnapshot, EdgeScheduleWindow, LocalTaskSnapshot,
+        ModelPolicy, TrackedEdgeTask, should_start_agent,
     };
     use crate::db::{schema, DbState};
     use chrono::{Local, TimeZone};
@@ -1142,7 +1286,7 @@ mod tests {
         .sanitized();
 
         assert_eq!(config.center_api_base, "http://127.0.0.1:8080");
-        assert_eq!(config.preferred_model, "small");
+        assert_eq!(config.preferred_model, "auto");
         assert_eq!(config.heartbeat_interval_sec, 5);
     }
 
@@ -1215,6 +1359,7 @@ mod tests {
             file_size: Some(123),
             file_mtime: Some("2026-04-08T20:00:00".into()),
             requested_model: Some("medium".into()),
+            local_model: Some("medium".into()),
             last_reported_status: Some("completed".into()),
             result_uploaded: false,
         };
@@ -1244,6 +1389,9 @@ mod tests {
             running_tasks: 0,
             is_busy: true,
             in_schedule_window: true,
+            local_gate_reasons: vec!["cpu_percent_threshold".into()],
+            recommended_model: Some("small".into()),
+            model_policy_reason: Some("resource_blocked".into()),
             collected_at: "2026-04-08T20:00:00Z".into(),
         };
         let allowed = EdgeResourceSnapshot {
@@ -1256,6 +1404,9 @@ mod tests {
             running_tasks: 0,
             is_busy: false,
             in_schedule_window: true,
+            local_gate_reasons: Vec::new(),
+            recommended_model: Some("small".into()),
+            model_policy_reason: Some("default".into()),
             collected_at: "2026-04-08T20:00:00Z".into(),
         };
 
@@ -1285,5 +1436,52 @@ mod tests {
             ..auto
         };
         assert!(!should_start_agent(&disabled, true));
+    }
+
+    #[test]
+    fn model_policy_blocks_large_v3_for_1060_6g() {
+        let config = EdgeAgentConfig {
+            preferred_model: "auto".into(),
+            gpu_name_override: Some("NVIDIA GeForce GTX 1060".into()),
+            gpu_vram_mb_override: Some(6144),
+            ..EdgeAgentConfig::default()
+        };
+        let resource = EdgeResourceSnapshot {
+            cpu_percent: Some(10.0),
+            memory_percent: Some(10.0),
+            gpu_percent: Some(10.0),
+            gpu_vram_percent: Some(10.0),
+            gpu_vram_used_mb: Some(512),
+            gpu_vram_total_mb: Some(6144),
+            running_tasks: 0,
+            is_busy: false,
+            in_schedule_window: true,
+            local_gate_reasons: Vec::new(),
+            recommended_model: None,
+            model_policy_reason: None,
+            collected_at: "2026-04-08T20:00:00Z".into(),
+        };
+
+        let policy = choose_model_policy(&config, &resource);
+        assert!(!policy.supports_large_v3);
+        assert_eq!(policy.preferred_model, "small");
+    }
+
+    #[test]
+    fn local_task_model_downgrades_large_v3_when_policy_forbids_it() {
+        let task = EdgeClaimTask {
+            id: "task-8d".into(),
+            video_path: r"D:\clips\demo.mp4".into(),
+            file_size: Some(10),
+            file_mtime: Some("2026-04-08T20:00:00Z".into()),
+            requested_model: Some("large-v3".into()),
+        };
+        let policy = ModelPolicy {
+            supports_large_v3: false,
+            preferred_model: "small".into(),
+            reason: "large_v3_blocked".into(),
+        };
+
+        assert_eq!(choose_local_task_model(&task, &policy), "medium");
     }
 }
