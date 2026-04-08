@@ -174,7 +174,12 @@ pub fn new_task_queue() -> (TaskQueueState, mpsc::UnboundedReceiver<QueueTask>) 
     )
 }
 
-pub fn start_worker(app: AppHandle, db: DbState, queue: TaskQueueState, mut rx: mpsc::UnboundedReceiver<QueueTask>) {
+pub fn start_worker(
+    app: Option<AppHandle>,
+    db: DbState,
+    queue: TaskQueueState,
+    mut rx: mpsc::UnboundedReceiver<QueueTask>,
+) {
     let preset = resolve_throughput_preset(&db);
     let optim = RuntimeOptimizationConfig::from_env_with_preset(preset);
     let ffmpeg_sem = Arc::new(Semaphore::new(optim.ffmpeg_concurrency.max(1)));
@@ -183,7 +188,7 @@ pub fn start_worker(app: AppHandle, db: DbState, queue: TaskQueueState, mut rx: 
     tauri::async_runtime::spawn(async move {
         while let Some(task) = rx.recv().await {
             if queue.take_canceled_before_start(&task.task_id) {
-                mark_canceled(&app, &db, &task.task_id, "queued").await;
+                mark_canceled(app.as_ref(), &db, &task.task_id, "queued").await;
                 continue;
             }
             let worker_permit = match inflight_sem.clone().acquire_owned().await {
@@ -246,7 +251,7 @@ pub fn recover_pending_tasks(db: &DbState, queue: &TaskQueueState) -> Result<usi
 }
 
 async fn process_task(
-    app: AppHandle,
+    app: Option<AppHandle>,
     db: DbState,
     task: QueueTask,
     cancel_token: CancellationToken,
@@ -275,7 +280,7 @@ async fn process_task(
     let mut model_path: Option<PathBuf> = None;
 
     if !ffmpeg_path.exists() {
-        mark_failed(&app, &db, &task.task_id, "FFMPEG_NOT_FOUND", "ffmpeg.exe not found").await;
+        mark_failed(app.as_ref(), &db, &task.task_id, "FFMPEG_NOT_FOUND", "ffmpeg.exe not found").await;
         return;
     }
     let queue_wait_ms = compute_queue_wait_ms(&task_detail.created_at);
@@ -290,14 +295,14 @@ async fn process_task(
         let ensured_model = match ensure_model(model_name).await {
             Ok(path) => path,
             Err(e) => {
-                mark_failed(&app, &db, &task.task_id, "MODEL_NOT_FOUND", &e.to_string()).await;
+                mark_failed(app.as_ref(), &db, &task.task_id, "MODEL_NOT_FOUND", &e.to_string()).await;
                 return;
             }
         };
         model_path = Some(ensured_model);
         if !whisper_path.exists() {
             mark_failed(
-                &app,
+                app.as_ref(),
                 &db,
                 &task.task_id,
                 "WHISPER_NOT_FOUND",
@@ -337,7 +342,7 @@ async fn process_task(
 
     for attempt in 0..=MAX_AUTO_RETRY {
         let run_res = run_single_attempt(
-            &app,
+            app.as_ref(),
             &db,
             &task_detail.id,
             &task_detail.file_path,
@@ -363,7 +368,7 @@ async fn process_task(
             Err(err) => {
                 let (code, msg) = map_error_code(&err.to_string());
                 if code == "TASK_CANCELED" {
-                    mark_canceled(&app, &db, &task_detail.id, "running").await;
+                    mark_canceled(app.as_ref(), &db, &task_detail.id, "running").await;
                     return;
                 }
                 if asr_engine == AsrEngine::FasterWhisper
@@ -376,7 +381,7 @@ async fn process_task(
                     let ensured_model = match ensure_model(model_name).await {
                         Ok(path) => path,
                         Err(e) => {
-                            mark_failed(&app, &db, &task_detail.id, "MODEL_NOT_FOUND", &e.to_string()).await;
+                            mark_failed(app.as_ref(), &db, &task_detail.id, "MODEL_NOT_FOUND", &e.to_string()).await;
                             return;
                         }
                     };
@@ -467,8 +472,8 @@ async fn process_task(
                             &format!("retrying attempt {}", attempt + 1),
                         );
                     }
-                    let _ = app.emit(
-                        "task_status",
+                    emit_task_status(
+                        app.as_ref(),
                         TaskStatusEvent {
                             task_id: task_detail.id.clone(),
                             status: "queued".into(),
@@ -480,7 +485,7 @@ async fn process_task(
                     sleep(Duration::from_millis(200)).await;
                     continue;
                 }
-                mark_failed(&app, &db, &task_detail.id, &code, &msg).await;
+                mark_failed(app.as_ref(), &db, &task_detail.id, &code, &msg).await;
                 return;
             }
         }
@@ -489,7 +494,7 @@ async fn process_task(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_single_attempt(
-    app: &AppHandle,
+    app: Option<&AppHandle>,
     db: &DbState,
     task_id: &str,
     file_path: &str,
@@ -620,8 +625,8 @@ async fn run_single_attempt(
             segments.extend(part_segments);
 
             let progress = (20.0 + (seg_idx + 1) as f32 / segment_plan.len() as f32 * 45.0) as u8;
-            let _ = app.emit(
-                "task_progress",
+            emit_task_progress(
+                app,
                 TaskProgressEvent {
                     task_id: task_id.to_string(),
                     progress: progress.min(70),
@@ -817,16 +822,16 @@ async fn run_single_attempt(
         );
     }
 
-    let _ = app.emit(
-        "task_progress",
+    emit_task_progress(
+        app,
         TaskProgressEvent {
             task_id: task_id.to_string(),
             progress: 100,
             phase: "done".into(),
         },
     );
-    let _ = app.emit(
-        "task_status",
+    emit_task_status(
+        app,
         TaskStatusEvent {
             task_id: task_id.to_string(),
             status: "succeeded".into(),
@@ -843,7 +848,7 @@ fn parse_task_mode(raw: &str) -> (&str, bool) {
     (normalized_model_name(raw), detect)
 }
 
-fn set_running_phase(app: &AppHandle, db: &DbState, task_id: &str, phase: &str, progress: u8, log: &str) {
+fn set_running_phase(app: Option<&AppHandle>, db: &DbState, task_id: &str, phase: &str, progress: u8, log: &str) {
     {
         let conn = match db.conn.lock() {
             Ok(c) => c,
@@ -852,8 +857,8 @@ fn set_running_phase(app: &AppHandle, db: &DbState, task_id: &str, phase: &str, 
         let _ = update_task_status(&conn, task_id, "running", Some(phase), None, None, false);
         let _ = insert_task_log(&conn, task_id, phase, "info", log);
     }
-    let _ = app.emit(
-        "task_status",
+    emit_task_status(
+        app,
         TaskStatusEvent {
             task_id: task_id.to_string(),
             status: "running".into(),
@@ -862,8 +867,8 @@ fn set_running_phase(app: &AppHandle, db: &DbState, task_id: &str, phase: &str, 
             error_msg: None,
         },
     );
-    let _ = app.emit(
-        "task_progress",
+    emit_task_progress(
+        app,
         TaskProgressEvent {
             task_id: task_id.to_string(),
             progress,
@@ -872,7 +877,7 @@ fn set_running_phase(app: &AppHandle, db: &DbState, task_id: &str, phase: &str, 
     );
 }
 
-async fn mark_failed(app: &AppHandle, db: &DbState, task_id: &str, code: &str, msg: &str) {
+async fn mark_failed(app: Option<&AppHandle>, db: &DbState, task_id: &str, code: &str, msg: &str) {
     {
         let conn = match db.conn.lock() {
             Ok(c) => c,
@@ -881,8 +886,8 @@ async fn mark_failed(app: &AppHandle, db: &DbState, task_id: &str, code: &str, m
         let _ = update_task_status(&conn, task_id, "failed", None, Some(code), Some(msg), true);
         let _ = insert_task_log(&conn, task_id, "failed", "error", msg);
     }
-    let _ = app.emit(
-        "task_status",
+    emit_task_status(
+        app,
         TaskStatusEvent {
             task_id: task_id.to_string(),
             status: "failed".into(),
@@ -893,7 +898,7 @@ async fn mark_failed(app: &AppHandle, db: &DbState, task_id: &str, code: &str, m
     );
 }
 
-async fn mark_canceled(app: &AppHandle, db: &DbState, task_id: &str, phase: &str) {
+async fn mark_canceled(app: Option<&AppHandle>, db: &DbState, task_id: &str, phase: &str) {
     {
         let conn = match db.conn.lock() {
             Ok(c) => c,
@@ -902,8 +907,8 @@ async fn mark_canceled(app: &AppHandle, db: &DbState, task_id: &str, phase: &str
         let _ = update_task_status(&conn, task_id, "canceled", Some(phase), None, None, true);
         let _ = insert_task_log(&conn, task_id, "canceled", "warn", "task canceled");
     }
-    let _ = app.emit(
-        "task_status",
+    emit_task_status(
+        app,
         TaskStatusEvent {
             task_id: task_id.to_string(),
             status: "canceled".into(),
@@ -912,6 +917,18 @@ async fn mark_canceled(app: &AppHandle, db: &DbState, task_id: &str, phase: &str
             error_msg: None,
         },
     );
+}
+
+fn emit_task_status(app: Option<&AppHandle>, payload: TaskStatusEvent) {
+    if let Some(handle) = app {
+        let _ = handle.emit("task_status", payload);
+    }
+}
+
+fn emit_task_progress(app: Option<&AppHandle>, payload: TaskProgressEvent) {
+    if let Some(handle) = app {
+        let _ = handle.emit("task_progress", payload);
+    }
 }
 
 fn local_temp_dir() -> PathBuf {

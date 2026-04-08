@@ -1,8 +1,12 @@
+use crate::core::task_queue::{self, QueueTask, TaskQueueState};
+use crate::db::DbState;
 use anyhow::{Context, Result};
 use chrono::{Local, Timelike};
 use reqwest::Client;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::net::UdpSocket;
@@ -14,6 +18,7 @@ use tokio::time::sleep;
 const CONFIG_ENV_KEY: &str = "VIDEO_GUARD_EDGE_AGENT_CONFIG";
 const AUTOSTART_ENV_KEY: &str = "VIDEO_GUARD_AGENT_AUTOSTART";
 const DEFAULT_HEARTBEAT_INTERVAL_SEC: u64 = 30;
+const DEFAULT_CLAIM_BATCH_SIZE: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -73,7 +78,7 @@ impl Default for EdgeAgentConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct EdgeResourceSnapshot {
     cpu_percent: Option<f32>,
     memory_percent: Option<f32>,
@@ -115,11 +120,71 @@ struct EdgeHeartbeatRequest {
     resource: EdgeResourceSnapshot,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct EdgeTaskClaimRequest {
+    node_id: String,
+    limit: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EdgeTaskStatusRequest {
+    node_id: String,
+    status: String,
+    last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct EdgeClaimTask {
+    id: String,
+    video_path: String,
+    file_size: Option<i64>,
+    file_mtime: Option<String>,
+    requested_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct EdgeClaimResponse {
+    success: bool,
+    eligible: Option<bool>,
+    reasons: Option<Vec<String>>,
+    tasks: Vec<EdgeClaimTask>,
+}
+
 #[derive(Debug, Clone)]
 struct AgentEnvelope {
     base_url: String,
     register: EdgeRegisterRequest,
     heartbeat: EdgeHeartbeatRequest,
+}
+
+#[derive(Clone)]
+struct AgentRuntimeContext {
+    db: DbState,
+    queue: TaskQueueState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct TrackedEdgeTask {
+    task_id: String,
+    node_id: String,
+    video_path: String,
+    normalized_video_path: String,
+    file_size: Option<i64>,
+    file_mtime: Option<String>,
+    requested_model: Option<String>,
+    last_reported_status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct EdgeAgentState {
+    tracked_tasks: BTreeMap<String, TrackedEdgeTask>,
+}
+
+#[derive(Debug, Clone)]
+struct LocalTaskSnapshot {
+    status: String,
+    error_code: Option<String>,
+    error_msg: Option<String>,
 }
 
 impl EdgeAgentConfig {
@@ -154,11 +219,7 @@ impl EdgeAgentConfig {
     }
 
     fn sanitized(mut self) -> Self {
-        self.center_api_base = self
-            .center_api_base
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
+        self.center_api_base = self.center_api_base.trim().trim_end_matches('/').to_string();
         self.api_key = trim_optional(self.api_key);
         self.node_id = trim_optional(self.node_id);
         self.editor_name = trim_optional(self.editor_name);
@@ -172,11 +233,7 @@ impl EdgeAgentConfig {
     }
 
     fn effective_node_id(&self) -> String {
-        if let Some(node_id) = self
-            .node_id
-            .as_ref()
-            .filter(|value| !value.trim().is_empty())
-        {
+        if let Some(node_id) = self.node_id.as_ref().filter(|value| !value.trim().is_empty()) {
             return node_id.trim().to_string();
         }
         let machine = self
@@ -188,7 +245,26 @@ impl EdgeAgentConfig {
     }
 }
 
-pub fn maybe_start_background_agent() {
+impl EdgeAgentState {
+    fn load(path: &Path) -> Self {
+        let raw = match fs::read_to_string(path) {
+            Ok(value) => value,
+            Err(_) => return Self::default(),
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let payload = serde_json::to_string_pretty(self)?;
+        fs::write(path, payload)?;
+        Ok(())
+    }
+}
+
+pub fn maybe_start_background_agent(db: DbState, queue: TaskQueueState) {
     let (config, path) = match EdgeAgentConfig::load_or_create() {
         Ok(value) => value,
         Err(err) => {
@@ -208,8 +284,9 @@ pub fn maybe_start_background_agent() {
         return;
     }
 
+    let context = AgentRuntimeContext { db, queue };
     tauri::async_runtime::spawn(async move {
-        if let Err(err) = run_loop(path, true).await {
+        if let Err(err) = run_loop(path, true, context).await {
             log::warn!("background edge agent stopped: {}", err);
         }
     });
@@ -217,12 +294,21 @@ pub fn maybe_start_background_agent() {
 
 pub fn run_headless_agent() -> Result<()> {
     let (_, path) = EdgeAgentConfig::load_or_create()?;
+    let (conn, db_path) = crate::db::init_database()?;
+    let db = crate::db::DbState::new(conn);
+    let (queue, queue_rx) = task_queue::new_task_queue();
+    task_queue::start_worker(None, db.clone(), queue.clone(), queue_rx);
+    let _ = task_queue::recover_pending_tasks(&db, &queue);
+    log::info!("headless edge agent database initialized at {}", db_path.display());
+
     let runtime = Builder::new_multi_thread().enable_all().build()?;
-    runtime.block_on(run_loop(path, false))
+    runtime.block_on(run_loop(path, false, AgentRuntimeContext { db, queue }))
 }
 
-async fn run_loop(config_path: PathBuf, background_mode: bool) -> Result<()> {
+async fn run_loop(config_path: PathBuf, background_mode: bool, context: AgentRuntimeContext) -> Result<()> {
     let client = Client::builder().timeout(Duration::from_secs(15)).build()?;
+    let state_path = agent_state_path()?;
+    let mut state = EdgeAgentState::load(&state_path);
     let mut registered = false;
 
     loop {
@@ -243,13 +329,15 @@ async fn run_loop(config_path: PathBuf, background_mode: bool) -> Result<()> {
             anyhow::bail!("center_api_base is required");
         }
 
-        let envelope = build_envelope(&config)?;
+        let resource = collect_resource_snapshot(&config, &context.db)?;
+        let envelope = build_envelope(&config, resource.clone())?;
         if !registered {
             match post_register(&client, &config, &envelope).await {
                 Ok(next_interval) => {
                     registered = true;
                     log::info!("edge node registered: {}", envelope.register.node_id);
                     if next_interval > 0 {
+                        state.save(&state_path)?;
                         sleep(Duration::from_secs(next_interval)).await;
                         continue;
                     }
@@ -274,11 +362,17 @@ async fn run_loop(config_path: PathBuf, background_mode: bool) -> Result<()> {
             }
         }
 
+        sync_local_task_statuses(&client, &config, &context.db, &mut state).await;
+        if should_claim_more_tasks(&resource) {
+            claim_and_enqueue_tasks(&client, &config, &context, &mut state).await;
+        }
+
+        state.save(&state_path)?;
         sleep(Duration::from_secs(config.heartbeat_interval_sec)).await;
     }
 }
 
-fn build_envelope(config: &EdgeAgentConfig) -> Result<AgentEnvelope> {
+fn build_envelope(config: &EdgeAgentConfig, resource: EdgeResourceSnapshot) -> Result<AgentEnvelope> {
     let node_id = config.effective_node_id();
     let machine_name = config
         .machine_name
@@ -286,20 +380,6 @@ fn build_envelope(config: &EdgeAgentConfig) -> Result<AgentEnvelope> {
         .or_else(default_machine_name)
         .context("machine name is unavailable")?;
     let ip_address = local_ip_address();
-    let now = chrono::Utc::now().to_rfc3339();
-    let in_schedule_window = is_in_schedule_window(&config.schedule_window, Local::now());
-    let resource = EdgeResourceSnapshot {
-        cpu_percent: None,
-        memory_percent: None,
-        gpu_percent: None,
-        gpu_vram_percent: None,
-        gpu_vram_used_mb: None,
-        gpu_vram_total_mb: config.gpu_vram_mb_override,
-        running_tasks: 0,
-        is_busy: false,
-        in_schedule_window,
-        collected_at: now.clone(),
-    };
     let supports_large_v3 = config
         .supports_large_v3
         .unwrap_or_else(crate::core::has_nvidia_gpu);
@@ -330,8 +410,8 @@ fn build_envelope(config: &EdgeAgentConfig) -> Result<AgentEnvelope> {
         ip_address,
         running_tasks: resource.running_tasks,
         is_busy: resource.is_busy,
-        in_schedule_window,
-        heartbeat_at: now,
+        in_schedule_window: resource.in_schedule_window,
+        heartbeat_at: resource.collected_at.clone(),
         resource,
     };
     Ok(AgentEnvelope {
@@ -341,11 +421,227 @@ fn build_envelope(config: &EdgeAgentConfig) -> Result<AgentEnvelope> {
     })
 }
 
-async fn post_register(
+fn collect_resource_snapshot(config: &EdgeAgentConfig, db: &DbState) -> Result<EdgeResourceSnapshot> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let running_tasks = count_active_tasks(db)? as u32;
+    let in_schedule_window = is_in_schedule_window(&config.schedule_window, Local::now());
+    Ok(EdgeResourceSnapshot {
+        cpu_percent: None,
+        memory_percent: None,
+        gpu_percent: None,
+        gpu_vram_percent: None,
+        gpu_vram_used_mb: None,
+        gpu_vram_total_mb: config.gpu_vram_mb_override,
+        running_tasks,
+        is_busy: running_tasks > 0,
+        in_schedule_window,
+        collected_at: now,
+    })
+}
+
+fn should_claim_more_tasks(resource: &EdgeResourceSnapshot) -> bool {
+    resource.in_schedule_window && !resource.is_busy && resource.running_tasks == 0
+}
+
+async fn claim_and_enqueue_tasks(
     client: &Client,
     config: &EdgeAgentConfig,
-    envelope: &AgentEnvelope,
-) -> Result<u64> {
+    context: &AgentRuntimeContext,
+    state: &mut EdgeAgentState,
+) {
+    let response = match post_claim(client, config).await {
+        Ok(value) => value,
+        Err(err) => {
+            log::warn!("edge task claim failed: {}", err);
+            return;
+        }
+    };
+    if !response.success {
+        log::warn!("edge claim response marked as unsuccessful");
+        return;
+    }
+    if response.eligible == Some(false) {
+        let reasons = response.reasons.unwrap_or_default().join(",");
+        log::info!("edge claim skipped by center gate: {}", reasons);
+        return;
+    }
+
+    for task in response.tasks {
+        match ensure_local_claimed_task(&context.db, &task, &config.preferred_model) {
+            Ok(inserted) => {
+                if inserted {
+                    if let Err(err) = context.queue.enqueue(QueueTask {
+                        task_id: task.id.clone(),
+                    }) {
+                        log::warn!("enqueue claimed task failed: {} {}", task.id, err);
+                        continue;
+                    }
+                }
+                state.tracked_tasks.insert(
+                    task.id.clone(),
+                    TrackedEdgeTask {
+                        task_id: task.id.clone(),
+                        node_id: config.effective_node_id(),
+                        video_path: task.video_path.clone(),
+                        normalized_video_path: normalize_path(&task.video_path),
+                        file_size: task.file_size,
+                        file_mtime: task.file_mtime.clone(),
+                        requested_model: task.requested_model.clone(),
+                        last_reported_status: None,
+                    },
+                );
+                log::info!("claimed remote task: {}", task.id);
+            }
+            Err(err) => {
+                log::warn!("persist claimed task failed: {} {}", task.id, err);
+            }
+        }
+    }
+}
+
+async fn sync_local_task_statuses(
+    client: &Client,
+    config: &EdgeAgentConfig,
+    db: &DbState,
+    state: &mut EdgeAgentState,
+) {
+    let task_ids = state.tracked_tasks.keys().cloned().collect::<Vec<_>>();
+    let mut completed = Vec::new();
+
+    for task_id in task_ids {
+        let Some(tracked) = state.tracked_tasks.get_mut(&task_id) else {
+            continue;
+        };
+        let snapshot = match load_local_task_snapshot(db, &task_id) {
+            Ok(Some(value)) => value,
+            Ok(None) => continue,
+            Err(err) => {
+                log::warn!("load local task snapshot failed: {} {}", task_id, err);
+                continue;
+            }
+        };
+
+        let Some(center_status) = map_local_status_to_center_status(&snapshot.status) else {
+            continue;
+        };
+        if tracked.last_reported_status.as_deref() == Some(center_status) {
+            if matches!(center_status, "failed" | "completed" | "cancelled") {
+                completed.push(task_id.clone());
+            }
+            continue;
+        }
+
+        let last_error = format_status_error(&snapshot);
+        match post_task_status(client, config, &task_id, center_status, last_error).await {
+            Ok(()) => {
+                tracked.last_reported_status = Some(center_status.to_string());
+                if matches!(center_status, "failed" | "completed" | "cancelled") {
+                    completed.push(task_id.clone());
+                }
+            }
+            Err(err) => {
+                log::warn!("edge task status sync failed: {} {}", task_id, err);
+            }
+        }
+    }
+
+    for task_id in completed {
+        state.tracked_tasks.remove(&task_id);
+    }
+}
+
+fn map_local_status_to_center_status(status: &str) -> Option<&'static str> {
+    match status {
+        "running" => Some("running"),
+        "failed" => Some("failed"),
+        "canceled" => Some("cancelled"),
+        "succeeded" => Some("completed"),
+        _ => None,
+    }
+}
+
+fn format_status_error(snapshot: &LocalTaskSnapshot) -> Option<String> {
+    match (snapshot.error_code.as_deref(), snapshot.error_msg.as_deref()) {
+        (Some(code), Some(message)) if !code.is_empty() && !message.is_empty() => Some(format!("{}: {}", code, message)),
+        (Some(code), _) if !code.is_empty() => Some(code.to_string()),
+        (_, Some(message)) if !message.is_empty() => Some(message.to_string()),
+        _ => None,
+    }
+}
+
+fn ensure_local_claimed_task(db: &DbState, task: &EdgeClaimTask, default_model: &str) -> Result<bool> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let file_name = Path::new(&task.video_path)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or(task.video_path.as_str())
+        .to_string();
+    let model = task
+        .requested_model
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(default_model)
+        .to_string();
+
+    let conn = db
+        .conn
+        .lock()
+        .map_err(|err| anyhow::anyhow!("DB_WRITE_FAILED: {}", err))?;
+    let existing = conn
+        .query_row(
+            "SELECT status FROM tasks WHERE id = ?1 LIMIT 1",
+            params![task.id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if existing.is_some() {
+        return Ok(false);
+    }
+
+    conn.execute(
+        "INSERT INTO tasks (
+            id, file_path, file_name, file_size, status, model, violation_cnt, created_at, updated_at, retry_count
+         ) VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 0, ?6, ?6, 0)",
+        params![task.id, task.video_path, file_name, task.file_size, model, now],
+    )?;
+    Ok(true)
+}
+
+fn load_local_task_snapshot(db: &DbState, task_id: &str) -> Result<Option<LocalTaskSnapshot>> {
+    let conn = db
+        .conn
+        .lock()
+        .map_err(|err| anyhow::anyhow!("DB_WRITE_FAILED: {}", err))?;
+    let row = conn
+        .query_row(
+            "SELECT status, error_code, error_msg FROM tasks WHERE id = ?1 LIMIT 1",
+            params![task_id],
+            |r| {
+                Ok(LocalTaskSnapshot {
+                    status: r.get(0)?,
+                    error_code: r.get(1)?,
+                    error_msg: r.get(2)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+fn count_active_tasks(db: &DbState) -> Result<i64> {
+    let conn = db
+        .conn
+        .lock()
+        .map_err(|err| anyhow::anyhow!("DB_WRITE_FAILED: {}", err))?;
+    let count = conn.query_row(
+        "SELECT COUNT(1) FROM tasks WHERE archived_at IS NULL AND status IN ('queued', 'running')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(count)
+}
+
+async fn post_register(client: &Client, config: &EdgeAgentConfig, envelope: &AgentEnvelope) -> Result<u64> {
     let response = client
         .post(format!("{}/api/edge/register", envelope.base_url))
         .headers(build_headers(config)?)
@@ -355,11 +651,7 @@ async fn post_register(
     parse_success_response(response).await
 }
 
-async fn post_heartbeat(
-    client: &Client,
-    config: &EdgeAgentConfig,
-    envelope: &AgentEnvelope,
-) -> Result<()> {
+async fn post_heartbeat(client: &Client, config: &EdgeAgentConfig, envelope: &AgentEnvelope) -> Result<()> {
     let response = client
         .post(format!("{}/api/edge/heartbeat", envelope.base_url))
         .headers(build_headers(config)?)
@@ -370,13 +662,45 @@ async fn post_heartbeat(
     Ok(())
 }
 
+async fn post_claim(client: &Client, config: &EdgeAgentConfig) -> Result<EdgeClaimResponse> {
+    let payload = EdgeTaskClaimRequest {
+        node_id: config.effective_node_id(),
+        limit: DEFAULT_CLAIM_BATCH_SIZE,
+    };
+    let response = client
+        .post(format!("{}/api/edge/tasks/claim", config.center_api_base))
+        .headers(build_headers(config)?)
+        .json(&payload)
+        .send()
+        .await?;
+    parse_json_response::<EdgeClaimResponse>(response).await
+}
+
+async fn post_task_status(
+    client: &Client,
+    config: &EdgeAgentConfig,
+    task_id: &str,
+    status: &str,
+    last_error: Option<String>,
+) -> Result<()> {
+    let payload = EdgeTaskStatusRequest {
+        node_id: config.effective_node_id(),
+        status: status.to_string(),
+        last_error,
+    };
+    let response = client
+        .post(format!("{}/api/edge/tasks/{}/status", config.center_api_base, task_id))
+        .headers(build_headers(config)?)
+        .json(&payload)
+        .send()
+        .await?;
+    let _ = parse_success_response(response).await?;
+    Ok(())
+}
+
 fn build_headers(config: &EdgeAgentConfig) -> Result<reqwest::header::HeaderMap> {
     let mut headers = reqwest::header::HeaderMap::new();
-    if let Some(api_key) = config
-        .api_key
-        .as_ref()
-        .filter(|value| !value.trim().is_empty())
-    {
+    if let Some(api_key) = config.api_key.as_ref().filter(|value| !value.trim().is_empty()) {
         headers.insert(
             "X-API-Key",
             reqwest::header::HeaderValue::from_str(api_key.trim())
@@ -387,24 +711,28 @@ fn build_headers(config: &EdgeAgentConfig) -> Result<reqwest::header::HeaderMap>
 }
 
 async fn parse_success_response(response: reqwest::Response) -> Result<u64> {
+    let payload = parse_json_response::<Value>(response).await?;
+    if payload.get("success").and_then(Value::as_bool).unwrap_or(false) {
+        return Ok(
+            payload
+                .get("next_heartbeat_in_sec")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+    }
+    anyhow::bail!("unexpected edge response: {}", payload)
+}
+
+async fn parse_json_response<T>(response: reqwest::Response) -> Result<T>
+where
+    T: for<'de> Deserialize<'de>,
+{
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     if !status.is_success() {
         anyhow::bail!("HTTP {}: {}", status, body);
     }
-    let payload = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
-    if payload
-        .get("success")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        let interval = payload
-            .get("next_heartbeat_in_sec")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        return Ok(interval);
-    }
-    anyhow::bail!("unexpected edge response: {}", body)
+    serde_json::from_str::<T>(&body).with_context(|| format!("parse response json failed: {}", body))
 }
 
 fn config_path() -> Result<PathBuf> {
@@ -415,6 +743,10 @@ fn config_path() -> Result<PathBuf> {
         }
     }
     Ok(crate::db::app_data_dir()?.join("edge_agent.json"))
+}
+
+fn agent_state_path() -> Result<PathBuf> {
+    Ok(crate::db::app_data_dir()?.join("edge_agent_state.json"))
 }
 
 fn trim_optional(value: Option<String>) -> Option<String> {
@@ -437,6 +769,10 @@ fn normalize_or_default(raw: &str, fallback: &str) -> String {
     }
 }
 
+fn normalize_path(raw: &str) -> String {
+    raw.replace('\\', "/").to_ascii_lowercase()
+}
+
 fn default_machine_name() -> Option<String> {
     env::var("COMPUTERNAME")
         .ok()
@@ -451,10 +787,7 @@ fn local_ip_address() -> Option<String> {
 }
 
 fn is_truthy(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
 fn parse_hhmm(raw: &str) -> Option<(u32, u32)> {
@@ -497,7 +830,10 @@ fn is_in_schedule_window(window: &EdgeScheduleWindow, now: chrono::DateTime<Loca
 
 #[cfg(test)]
 mod tests {
-    use super::{is_in_schedule_window, EdgeAgentConfig, EdgeScheduleWindow};
+    use super::{
+        format_status_error, is_in_schedule_window, map_local_status_to_center_status, normalize_path,
+        EdgeAgentConfig, EdgeScheduleWindow, LocalTaskSnapshot,
+    };
     use chrono::{Local, TimeZone};
 
     #[test]
@@ -539,5 +875,32 @@ mod tests {
         assert_eq!(config.center_api_base, "http://127.0.0.1:8080");
         assert_eq!(config.preferred_model, "small");
         assert_eq!(config.heartbeat_interval_sec, 5);
+    }
+
+    #[test]
+    fn local_status_maps_to_center_contract() {
+        assert_eq!(map_local_status_to_center_status("running"), Some("running"));
+        assert_eq!(map_local_status_to_center_status("failed"), Some("failed"));
+        assert_eq!(map_local_status_to_center_status("canceled"), Some("cancelled"));
+        assert_eq!(map_local_status_to_center_status("succeeded"), Some("completed"));
+        assert_eq!(map_local_status_to_center_status("queued"), None);
+    }
+
+    #[test]
+    fn error_formatter_prefers_code_and_message() {
+        let snapshot = LocalTaskSnapshot {
+            status: "failed".into(),
+            error_code: Some("MODEL_NOT_FOUND".into()),
+            error_msg: Some("model missing".into()),
+        };
+        assert_eq!(
+            format_status_error(&snapshot).as_deref(),
+            Some("MODEL_NOT_FOUND: model missing")
+        );
+    }
+
+    #[test]
+    fn normalize_path_is_case_insensitive_windows_style() {
+        assert_eq!(normalize_path(r"D:\Videos\Test.mp4"), "d:/videos/test.mp4");
     }
 }

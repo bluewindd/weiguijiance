@@ -1,0 +1,42 @@
+# Phase 7B Edge Agent Task Control
+
+## Entry Points
+
+- GUI mode: normal Tauri startup
+- Headless mode: `weiguijiance.exe --edge-agent`
+
+The headless entry point initializes the local SQLite database, starts the local task worker, recovers queued/running tasks, and then enters the center-sync loop.
+
+## Current Loop
+
+Per heartbeat cycle the edge agent does:
+
+1. Load `edge_agent.json`
+2. Register when needed
+3. Send heartbeat
+4. Sync local terminal/running status to center
+5. Claim remote tasks when:
+   - inside schedule window
+   - no local queued/running task exists
+6. Insert claimed tasks into local `tasks`
+7. Enqueue newly claimed tasks into the existing local worker
+
+## Local To Center Status Mapping
+
+- local `running` -> center `running`
+- local `failed` -> center `failed`
+- local `canceled` -> center `cancelled`
+- local `succeeded` -> center `completed`
+
+Local `queued` is not mirrored because center already set the remote task to `claimed` during claim.
+
+## Phase 7B Scope
+
+This phase only closes:
+
+- task claim
+- task ownership
+- local execution handoff
+- status backfill to center
+
+Result upload and strict overwrite rules belong to Phase 7C.

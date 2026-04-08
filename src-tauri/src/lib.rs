@@ -14,7 +14,7 @@ pub fn run() {
             let db_state = db::DbState::new(conn);
             let (queue_state, queue_rx) = core::task_queue::new_task_queue();
             core::task_queue::start_worker(
-                app.handle().clone(),
+                Some(app.handle().clone()),
                 db_state.clone(),
                 queue_state.clone(),
                 queue_rx,
@@ -27,10 +27,10 @@ pub fn run() {
                 }
                 Err(e) => log::warn!("recover pending tasks failed: {}", e),
             }
-            app.manage(db_state);
-            app.manage(queue_state);
+            app.manage(db_state.clone());
+            app.manage(queue_state.clone());
             log::info!("database initialized at {}", db_path.display());
-            core::edge_agent::maybe_start_background_agent();
+            core::edge_agent::maybe_start_background_agent(db_state.clone(), queue_state.clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
