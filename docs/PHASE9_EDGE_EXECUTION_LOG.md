@@ -57,6 +57,40 @@ powershell -ExecutionPolicy Bypass -File tests\phase9_smoke_backend.ps1 -RepoRoo
 
 - 进入 Phase 9D 夜间试运行执行清单与观测指标固化。
 
+## Phase 9C：真实边缘机投放准备（已完成）
+
+日期：2026-04-08
+
+### 现场条件
+
+- 目标机器：`192.168.2.65` / `Desktop-mr72sjo`
+- 中心地址：`http://192.168.2.19:8080`
+- 当前策略：`edge_api.require_api_key = false`
+
+### 已完成
+
+- 已为目标机生成专用配置：
+  - `reports/phase9/desktop-mr72sjo.edge_agent.json`
+- 已将投放包复制到目标机共享目录：
+  - `\\192.168.2.65\0-成品视频共享\VideoGuardPhase9`
+- 投放内容：
+  - `weiguijiance.exe`
+  - `edge_agent.json`
+  - `README_PHASE9.txt`
+
+### 目标机启动顺序
+
+```powershell
+weiguijiance.exe --edge-agent-print-paths
+weiguijiance.exe --edge-agent-self-check
+weiguijiance.exe --edge-agent
+```
+
+### 当前剩余问题
+
+- 本会话已能把包投放到目标机共享目录，但还**不能直接远程启动该 exe**。
+- 因此“真实边缘机主动 register/heartbeat”还差最后一步现场执行。
+
 ## Phase 9D：夜间试运行（边缘侧执行前清单）
 
 日期：2026-04-08
@@ -86,6 +120,30 @@ weiguijiance.exe --edge-agent-print-paths
 1. 需要真实剪辑机开机与任务计划/服务权限。
 2. 需要真实中心 API Key 与局域网连通性。
 
+## Phase 9D：真实夜间试运行准备（边缘侧）
+
+日期：2026-04-08
+
+### 已完成
+
+- 目标机投放包已就位：
+  - `\\192.168.2.65\0-成品视频共享\VideoGuardPhase9`
+- 当前推荐先做一次人工启动，再决定是否上计划任务：
+  1. 放置 `edge_agent.json` 到 `%LOCALAPPDATA%\violation-detector\edge_agent.json`
+  2. 跑 `--edge-agent-self-check`
+  3. 跑 `--edge-agent`
+
+### 夜跑前验收点
+
+1. 自检报告生成成功
+2. 日志文件持续写入
+3. 中心 `/api/edge/nodes` 能看到 `edge-desktop-mr72sjo`
+4. 中心 `/api/edge/ops/snapshot` 能看到 heartbeat_recent=true
+
+### 剩余 blocker
+
+- 仍需目标机上的**最后一步执行权限**（人工点启动或允许计划任务/服务创建）
+
 ## Phase 9E：边缘侧参数建议（V1）
 
 日期：2026-04-08
@@ -109,4 +167,5 @@ weiguijiance.exe --edge-agent-print-paths
 
 - ✅ 边缘实机运行前置能力（路径可见、自检可见、日志可见）完成
 - ✅ 本地测试与 smoke 通过
-- ⛔ 真实剪辑机安装/自启动/夜间试跑仍需现场权限（hard blocker）
+- ✅ 目标机投放包已复制到真实共享目录
+- ⛔ 剩余唯一 blocker：**本会话无法直接在 `192.168.2.65` 上远程启动/注册自启动**
