@@ -79,3 +79,34 @@ The edge agent also refuses claim when:
 
 - outside schedule window
 - local queued/running task already exists
+
+## Observability Contract
+
+When a claim is skipped or refused, the agent should emit a stable reason string so the center can explain the idle state.
+
+Recommended reason taxonomy:
+
+- `outside_schedule_window`
+- `cpu_over_threshold`
+- `memory_over_threshold`
+- `gpu_over_threshold`
+- `vram_over_threshold`
+- `center_unreachable`
+- `auth_failed`
+- `node_disabled`
+- `local_task_active`
+- `task_already_claimed`
+
+Recommended fields in logs / telemetry:
+
+- `node_id`
+- `task_id` if applicable
+- `claim_block_reason`
+- current resource snapshot
+- current schedule window state
+
+This reason should appear in both local logs and center-visible status so operators can distinguish:
+
+- not scheduled
+- scheduled but gated
+- scheduled but temporarily blocked

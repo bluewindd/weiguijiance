@@ -68,3 +68,51 @@ curl http://127.0.0.1:8080/api/edge/tasks
 ## No-Dev-Env Principle
 
 The deployment target is still a packaged runtime. Client machines must not need Python, Rust, or Node installed to run the edge agent.
+
+## Phase 8 Production Contract
+
+Phase 8 keeps the same launch model and tightens the deployment guarantee:
+
+- GUI mode stays for manual editing and local review
+- Headless mode stays the background agent path
+- Closing the UI must not stop:
+  - register
+  - heartbeat
+  - task claim
+  - task execution
+  - result report
+
+### Packaging Expectations
+
+- ship as an installer or portable runtime bundle
+- keep the last known good package available for rollback
+- preserve:
+  - local config
+  - local task queue
+  - local SQLite state
+
+### Upgrade / Rollback Guidance
+
+- upgrade should replace binaries and bundled resources only
+- local config migration must be backward compatible whenever possible
+- if a new package fails in real use, reinstall the previous package and keep the local data directory intact
+
+### Startup Options
+
+Operational deployment may use one of the following:
+
+- user logon autostart
+- scheduled task
+- Windows service wrapper
+
+The exact machine-level method is an operations decision and should not require source-code changes.
+
+### Operational Visibility
+
+The headless agent should make it obvious why it is idle:
+
+- outside 19:00~09:00 window
+- local CPU / memory / GPU / VRAM over threshold
+- center unreachable
+- task already claimed locally
+- node disabled by center
