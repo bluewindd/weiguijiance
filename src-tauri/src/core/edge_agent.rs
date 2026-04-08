@@ -323,9 +323,7 @@ pub fn maybe_start_background_agent(db: DbState, queue: TaskQueueState) {
         .ok()
         .map(|value| is_truthy(&value))
         .unwrap_or(false);
-    let should_start = config.enabled
-        && !config.center_api_base.trim().is_empty()
-        && (config.auto_start || force_autostart);
+    let should_start = should_start_agent(&config, force_autostart);
     if !should_start {
         return;
     }
@@ -1031,6 +1029,12 @@ fn normalize_or_default(raw: &str, fallback: &str) -> String {
     }
 }
 
+fn should_start_agent(config: &EdgeAgentConfig, force_autostart: bool) -> bool {
+    config.enabled
+        && !config.center_api_base.trim().is_empty()
+        && (config.auto_start || force_autostart)
+}
+
 fn normalize_path(raw: &str) -> String {
     raw.replace('\\', "/").to_ascii_lowercase()
 }
@@ -1095,7 +1099,7 @@ mod tests {
     use super::{
         build_result_payload, format_status_error, is_in_schedule_window, map_local_status_to_center_status,
         normalize_path, should_claim_more_tasks, EdgeAgentConfig, EdgeResourceSnapshot, EdgeScheduleWindow,
-        LocalTaskSnapshot, TrackedEdgeTask,
+        LocalTaskSnapshot, TrackedEdgeTask, should_start_agent,
     };
     use crate::db::{schema, DbState};
     use chrono::{Local, TimeZone};
@@ -1257,5 +1261,29 @@ mod tests {
 
         assert!(!should_claim_more_tasks(&blocked));
         assert!(should_claim_more_tasks(&allowed));
+    }
+
+    #[test]
+    fn should_start_agent_requires_enable_base_url_and_autostart_signal() {
+        let base = EdgeAgentConfig {
+            enabled: true,
+            center_api_base: "http://127.0.0.1:8080".into(),
+            auto_start: false,
+            ..EdgeAgentConfig::default()
+        };
+        assert!(!should_start_agent(&base, false));
+        assert!(should_start_agent(&base, true));
+
+        let auto = EdgeAgentConfig {
+            auto_start: true,
+            ..base.clone()
+        };
+        assert!(should_start_agent(&auto, false));
+
+        let disabled = EdgeAgentConfig {
+            enabled: false,
+            ..auto
+        };
+        assert!(!should_start_agent(&disabled, true));
     }
 }
