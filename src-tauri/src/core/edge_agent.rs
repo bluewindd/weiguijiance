@@ -5,7 +5,7 @@ use chrono::{Local, Timelike};
 use reqwest::Client;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -26,6 +26,15 @@ const MEMORY_LIMIT_PERCENT: f32 = 75.0;
 const GPU_LIMIT_PERCENT: f32 = 70.0;
 const GPU_VRAM_LIMIT_PERCENT: f32 = 75.0;
 const LARGE_V3_MIN_VRAM_MB: u64 = 8 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct EdgeAgentRuntimePaths {
+    pub app_data_dir: PathBuf,
+    pub config_path: PathBuf,
+    pub state_path: PathBuf,
+    pub log_path: PathBuf,
+    pub self_check_report_path: PathBuf,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -351,6 +360,86 @@ pub fn maybe_start_background_agent(db: DbState, queue: TaskQueueState) {
             log::warn!("background edge agent stopped: {}", err);
         }
     });
+}
+
+pub fn edge_agent_runtime_paths() -> Result<EdgeAgentRuntimePaths> {
+    let app_data_dir = crate::db::app_data_dir()?;
+    let config_path = config_path()?;
+    let state_path = agent_state_path()?;
+    let log_path = agent_log_path()?;
+    let self_check_report_path = edge_agent_self_check_report_path()?;
+    Ok(EdgeAgentRuntimePaths {
+        app_data_dir,
+        config_path,
+        state_path,
+        log_path,
+        self_check_report_path,
+    })
+}
+
+pub fn edge_agent_log_path() -> Result<PathBuf> {
+    agent_log_path()
+}
+
+pub fn run_headless_agent_self_check() -> Result<PathBuf> {
+    let paths = edge_agent_runtime_paths()?;
+    let config_preexisting = paths.config_path.exists();
+    let (config, _) = EdgeAgentConfig::load_or_create()?;
+    let (conn, db_path) = crate::db::init_database()?;
+    let db = crate::db::DbState::new(conn);
+    let resource = collect_resource_snapshot(&config, &db)?;
+    let policy = choose_model_policy(&config, &resource);
+    let local_gate_reasons = local_claim_block_reasons(&resource);
+
+    let report = json!({
+        "generated_at": chrono::Utc::now().to_rfc3339(),
+        "paths": {
+            "app_data_dir": paths.app_data_dir.display().to_string(),
+            "config_path": paths.config_path.display().to_string(),
+            "state_path": paths.state_path.display().to_string(),
+            "log_path": paths.log_path.display().to_string(),
+            "db_path": db_path.display().to_string(),
+            "self_check_report_path": paths.self_check_report_path.display().to_string(),
+        },
+        "config": {
+            "preexisting": config_preexisting,
+            "enabled": config.enabled,
+            "auto_start": config.auto_start,
+            "center_api_base": config.center_api_base,
+            "api_key_configured": config
+                .api_key
+                .as_ref()
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false),
+            "node_id_effective": config.effective_node_id(),
+            "editor_name": config.editor_name,
+            "machine_name": config.machine_name,
+            "preferred_model": config.preferred_model,
+            "heartbeat_interval_sec": config.heartbeat_interval_sec,
+            "schedule_window": config.schedule_window,
+        },
+        "network": {
+            "local_ip": local_ip_address(),
+        },
+        "resource": resource,
+        "model_policy": {
+            "supports_large_v3": policy.supports_large_v3,
+            "preferred_model": policy.preferred_model,
+            "reason": policy.reason,
+        },
+        "local_claim_gate": {
+            "eligible": local_gate_reasons.is_empty(),
+            "reasons": local_gate_reasons,
+        }
+    });
+    if let Some(parent) = paths.self_check_report_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(
+        &paths.self_check_report_path,
+        serde_json::to_string_pretty(&report)?,
+    )?;
+    Ok(paths.self_check_report_path)
 }
 
 pub fn run_headless_agent() -> Result<()> {
@@ -985,6 +1074,14 @@ fn agent_state_path() -> Result<PathBuf> {
     Ok(crate::db::app_data_dir()?.join("edge_agent_state.json"))
 }
 
+fn agent_log_path() -> Result<PathBuf> {
+    Ok(crate::db::app_data_dir()?.join("logs").join("edge-agent.log"))
+}
+
+fn edge_agent_self_check_report_path() -> Result<PathBuf> {
+    Ok(crate::db::app_data_dir()?.join("edge-agent-self-check.json"))
+}
+
 fn collect_cpu_memory_metrics() -> (Option<f32>, Option<f32>) {
     let mut system = System::new_all();
     system.refresh_all();
@@ -1241,9 +1338,10 @@ fn is_in_schedule_window(window: &EdgeScheduleWindow, now: chrono::DateTime<Loca
 mod tests {
     use super::{
         build_result_payload, choose_local_task_model, choose_model_policy, format_status_error,
-        is_in_schedule_window, map_local_status_to_center_status, normalize_path, should_claim_more_tasks,
-        EdgeAgentConfig, EdgeClaimTask, EdgeResourceSnapshot, EdgeScheduleWindow, LocalTaskSnapshot,
-        ModelPolicy, TrackedEdgeTask, should_start_agent,
+        edge_agent_runtime_paths, is_in_schedule_window, map_local_status_to_center_status, normalize_path,
+        run_headless_agent_self_check, should_claim_more_tasks, should_start_agent, EdgeAgentConfig,
+        EdgeClaimTask, EdgeResourceSnapshot, EdgeScheduleWindow, LocalTaskSnapshot, ModelPolicy,
+        TrackedEdgeTask,
     };
     use crate::db::{schema, DbState};
     use chrono::{Local, TimeZone};
@@ -1483,5 +1581,24 @@ mod tests {
         };
 
         assert_eq!(choose_local_task_model(&task, &policy), "medium");
+    }
+
+    #[test]
+    fn runtime_paths_expose_expected_filenames() {
+        let paths = edge_agent_runtime_paths().expect("load edge runtime paths");
+        assert!(paths.config_path.ends_with("edge_agent.json"));
+        assert!(paths.state_path.ends_with("edge_agent_state.json"));
+        assert!(paths.log_path.ends_with("logs/edge-agent.log"));
+        assert!(paths.self_check_report_path.ends_with("edge-agent-self-check.json"));
+    }
+
+    #[test]
+    fn self_check_writes_report_file() {
+        let report_path = run_headless_agent_self_check().expect("run self check");
+        assert!(report_path.exists());
+        let payload = std::fs::read_to_string(&report_path).expect("read self check report");
+        let parsed: serde_json::Value = serde_json::from_str(&payload).expect("parse self check report");
+        assert_eq!(parsed["config"]["heartbeat_interval_sec"].is_number(), true);
+        assert_eq!(parsed["local_claim_gate"]["reasons"].is_array(), true);
     }
 }

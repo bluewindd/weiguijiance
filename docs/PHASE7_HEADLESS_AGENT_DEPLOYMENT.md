@@ -116,3 +116,76 @@ The headless agent should make it obvious why it is idle:
 - center unreachable
 - task already claimed locally
 - node disabled by center
+
+## Phase 9 Operational Addendum
+
+This addendum tightens the same launch contract for real deployment trials.
+
+### Real-world launch checklist
+
+1. Confirm the packaged binary exists on the clip machine.
+2. Confirm `%LOCALAPPDATA%\violation-detector\edge_agent.json` is writable.
+3. Confirm `center_api_base` uses the LAN address, not `127.0.0.1`.
+4. Confirm `node_id` is stable and unique per machine.
+5. Confirm logs are written to the configured `logs` directory.
+6. Start the agent with:
+
+```powershell
+weiguijiance.exe --edge-agent
+```
+
+### Recommended local paths
+
+- Config: `%LOCALAPPDATA%\violation-detector\edge_agent.json`
+- Data: `C:\VideoGuard\data\`
+- Logs: `C:\VideoGuard\logs\`
+- Optional model cache: `C:\VideoGuard\models\`
+
+### Trial-time smoke checks
+
+From the center machine:
+
+```powershell
+Invoke-RestMethod http://<center-ip>:8080/api/edge/nodes
+Invoke-RestMethod http://<center-ip>:8080/api/edge/tasks?limit=10
+```
+
+> If edge API key auth is enabled on the center, include the matching `X-API-Key` header.
+
+From the edge machine:
+
+- verify `register` succeeds
+- verify `heartbeat` keeps flowing
+- verify one task can be claimed and completed
+- verify result upload returns success
+
+### Autostart options
+
+Machine-level startup is an ops choice:
+
+- user logon autostart
+- scheduled task
+- Windows service wrapper
+
+### Rollback
+
+If the trial build fails:
+
+1. Stop the headless agent or service.
+2. Restore the last known good package.
+3. Keep the local config / data / logs intact.
+4. Restart the agent and re-register the node.
+
+### Accept / reject criteria
+
+Accept when:
+
+- register, heartbeat, claim, execute, result all work on a real LAN
+- UI closed does not stop the agent
+- time window / resource gates are visible
+
+Reject when:
+
+- the agent depends on a developer environment
+- the machine needs manual restart to keep running
+- result reporting is not idempotent

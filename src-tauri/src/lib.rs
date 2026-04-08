@@ -1,11 +1,14 @@
 mod commands;
 mod core;
 mod db;
+use env_logger::Target;
+use std::fs::{self, OpenOptions};
+use std::path::Path;
 use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let _ = env_logger::builder().is_test(false).try_init();
+    init_logger(None);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_fs::init())
@@ -61,11 +64,68 @@ pub fn run() {
 }
 
 pub fn run_edge_agent_headless() {
-    let _ = env_logger::builder().is_test(false).try_init();
+    init_logger(core::edge_agent::edge_agent_log_path().ok());
     match core::edge_agent::run_headless_agent() {
         Ok(()) => {}
         Err(err) => {
             log::error!("edge agent exited with error: {}", err);
         }
     }
+}
+
+pub fn run_edge_agent_print_paths() {
+    init_logger(core::edge_agent::edge_agent_log_path().ok());
+    match core::edge_agent::edge_agent_runtime_paths() {
+        Ok(paths) => {
+            log::info!("edge agent app_data_dir: {}", paths.app_data_dir.display());
+            log::info!("edge agent config_path: {}", paths.config_path.display());
+            log::info!("edge agent state_path: {}", paths.state_path.display());
+            log::info!("edge agent log_path: {}", paths.log_path.display());
+            log::info!(
+                "edge agent self_check_report_path: {}",
+                paths.self_check_report_path.display()
+            );
+        }
+        Err(err) => log::error!("edge agent print paths failed: {}", err),
+    }
+}
+
+pub fn run_edge_agent_self_check() {
+    init_logger(core::edge_agent::edge_agent_log_path().ok());
+    match core::edge_agent::run_headless_agent_self_check() {
+        Ok(path) => log::info!("edge agent self-check report written: {}", path.display()),
+        Err(err) => log::error!("edge agent self-check failed: {}", err),
+    }
+}
+
+fn init_logger(log_path: Option<std::path::PathBuf>) {
+    let mut builder = env_logger::Builder::new();
+    builder.is_test(false);
+    builder.format_timestamp_secs();
+    if let Some(path) = log_path {
+        if let Some(file) = open_log_file(&path) {
+            builder.target(Target::Pipe(Box::new(file)));
+        }
+    }
+
+    if let Ok(filters) = std::env::var("RUST_LOG") {
+        builder.parse_filters(&filters);
+    } else {
+        builder.filter_level(log::LevelFilter::Info);
+    }
+
+    let _ = builder.try_init();
+}
+
+fn open_log_file(path: &Path) -> Option<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return None;
+        }
+    }
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
 }
