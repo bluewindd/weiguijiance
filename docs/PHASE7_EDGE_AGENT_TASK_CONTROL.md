@@ -39,4 +39,22 @@ This phase only closes:
 - local execution handoff
 - status backfill to center
 
-Result upload and strict overwrite rules belong to Phase 7C.
+## Phase 7C Extension
+
+After local task success, the edge agent now posts:
+
+- transcript segments
+- violation rows
+- `node_id`
+- `video_path`
+- `normalized_video_path`
+- `file_size`
+- `file_mtime`
+
+to `POST /api/edge/tasks/{task_id}/result`.
+
+The center overwrite key is:
+
+- `node_id + normalized_video_path + file_size + file_mtime`
+
+So same-version re-upload overwrites, while same-name-different-path does not.

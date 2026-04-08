@@ -133,6 +133,45 @@ struct EdgeTaskStatusRequest {
     last_error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct EdgeTaskTranscriptItem {
+    seg_index: i64,
+    start_ms: i64,
+    end_ms: i64,
+    text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EdgeTaskResultViolationItem {
+    word: String,
+    category: Option<String>,
+    severity: Option<i64>,
+    context: String,
+    start_ms: i64,
+    end_ms: i64,
+    seg_index: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EdgeTaskResultRequest {
+    node_id: String,
+    filename: String,
+    video_path: String,
+    normalized_video_path: String,
+    file_size: i64,
+    file_mtime: String,
+    file_hash: Option<String>,
+    detect_time: String,
+    model_name: Option<String>,
+    requested_model: Option<String>,
+    wordlist_version: Option<String>,
+    max_severity: i64,
+    violations_count: i64,
+    transcripts: Vec<EdgeTaskTranscriptItem>,
+    violations: Vec<EdgeTaskResultViolationItem>,
+    full_text: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct EdgeClaimTask {
     id: String,
@@ -173,6 +212,7 @@ struct TrackedEdgeTask {
     file_mtime: Option<String>,
     requested_model: Option<String>,
     last_reported_status: Option<String>,
+    result_uploaded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -488,6 +528,7 @@ async fn claim_and_enqueue_tasks(
                         file_mtime: task.file_mtime.clone(),
                         requested_model: task.requested_model.clone(),
                         last_reported_status: None,
+                        result_uploaded: false,
                     },
                 );
                 log::info!("claimed remote task: {}", task.id);
@@ -525,22 +566,41 @@ async fn sync_local_task_statuses(
             continue;
         };
         if tracked.last_reported_status.as_deref() == Some(center_status) {
-            if matches!(center_status, "failed" | "completed" | "cancelled") {
+            if matches!(center_status, "failed" | "cancelled")
+                || (center_status == "completed" && tracked.result_uploaded)
+            {
                 completed.push(task_id.clone());
+                continue;
             }
-            continue;
         }
 
         let last_error = format_status_error(&snapshot);
         match post_task_status(client, config, &task_id, center_status, last_error).await {
             Ok(()) => {
                 tracked.last_reported_status = Some(center_status.to_string());
-                if matches!(center_status, "failed" | "completed" | "cancelled") {
+                if matches!(center_status, "failed" | "cancelled") {
                     completed.push(task_id.clone());
                 }
             }
             Err(err) => {
                 log::warn!("edge task status sync failed: {} {}", task_id, err);
+            }
+        }
+
+        if center_status == "completed" && !tracked.result_uploaded {
+            match build_result_payload(db, tracked) {
+                Ok(payload) => match post_task_result(client, config, &task_id, &payload).await {
+                    Ok(()) => {
+                        tracked.result_uploaded = true;
+                        completed.push(task_id.clone());
+                    }
+                    Err(err) => {
+                        log::warn!("edge task result upload failed: {} {}", task_id, err);
+                    }
+                },
+                Err(err) => {
+                    log::warn!("build task result payload failed: {} {}", task_id, err);
+                }
             }
         }
     }
@@ -698,6 +758,22 @@ async fn post_task_status(
     Ok(())
 }
 
+async fn post_task_result(
+    client: &Client,
+    config: &EdgeAgentConfig,
+    task_id: &str,
+    payload: &EdgeTaskResultRequest,
+) -> Result<()> {
+    let response = client
+        .post(format!("{}/api/edge/tasks/{}/result", config.center_api_base, task_id))
+        .headers(build_headers(config)?)
+        .json(payload)
+        .send()
+        .await?;
+    let _ = parse_success_response(response).await?;
+    Ok(())
+}
+
 fn build_headers(config: &EdgeAgentConfig) -> Result<reqwest::header::HeaderMap> {
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(api_key) = config.api_key.as_ref().filter(|value| !value.trim().is_empty()) {
@@ -747,6 +823,123 @@ fn config_path() -> Result<PathBuf> {
 
 fn agent_state_path() -> Result<PathBuf> {
     Ok(crate::db::app_data_dir()?.join("edge_agent_state.json"))
+}
+
+fn build_result_payload(db: &DbState, tracked: &TrackedEdgeTask) -> Result<EdgeTaskResultRequest> {
+    let transcripts = load_transcripts(db, &tracked.task_id)?;
+    let violations = load_violations(db, &tracked.task_id)?;
+    let full_text = transcripts
+        .iter()
+        .map(|item| item.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let max_severity = violations
+        .iter()
+        .filter_map(|item| item.severity)
+        .max()
+        .unwrap_or(0);
+    let (file_size, file_mtime) = resolve_file_identity(tracked)?;
+    let filename = Path::new(&tracked.video_path)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or(tracked.video_path.as_str())
+        .to_string();
+
+    Ok(EdgeTaskResultRequest {
+        node_id: tracked.node_id.clone(),
+        filename,
+        video_path: tracked.video_path.clone(),
+        normalized_video_path: tracked.normalized_video_path.clone(),
+        file_size,
+        file_mtime,
+        file_hash: None,
+        detect_time: chrono::Utc::now().to_rfc3339(),
+        model_name: tracked.requested_model.clone(),
+        requested_model: tracked.requested_model.clone(),
+        wordlist_version: load_wordlist_version(db, &tracked.task_id)?,
+        max_severity,
+        violations_count: violations.len() as i64,
+        transcripts,
+        violations,
+        full_text,
+    })
+}
+
+fn resolve_file_identity(tracked: &TrackedEdgeTask) -> Result<(i64, String)> {
+    if let (Some(file_size), Some(file_mtime)) = (tracked.file_size, tracked.file_mtime.clone()) {
+        return Ok((file_size, file_mtime));
+    }
+    let metadata = fs::metadata(&tracked.video_path)
+        .with_context(|| format!("read file metadata failed: {}", tracked.video_path))?;
+    let modified = metadata.modified().ok();
+    let file_mtime = tracked.file_mtime.clone().unwrap_or_else(|| {
+        modified
+            .map(|value| chrono::DateTime::<chrono::Utc>::from(value).to_rfc3339())
+            .unwrap_or_else(|| chrono::Utc::now().to_rfc3339())
+    });
+    Ok((tracked.file_size.unwrap_or(metadata.len() as i64), file_mtime))
+}
+
+fn load_wordlist_version(db: &DbState, task_id: &str) -> Result<Option<String>> {
+    let conn = db
+        .conn
+        .lock()
+        .map_err(|err| anyhow::anyhow!("DB_WRITE_FAILED: {}", err))?;
+    let value = conn
+        .query_row(
+            "SELECT word_lib_ver FROM tasks WHERE id = ?1 LIMIT 1",
+            params![task_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(value)
+}
+
+fn load_transcripts(db: &DbState, task_id: &str) -> Result<Vec<EdgeTaskTranscriptItem>> {
+    let conn = db
+        .conn
+        .lock()
+        .map_err(|err| anyhow::anyhow!("DB_WRITE_FAILED: {}", err))?;
+    let mut stmt = conn.prepare(
+        "SELECT seg_index, start_ms, end_ms, text FROM transcripts WHERE task_id = ?1 ORDER BY seg_index ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![task_id], |row| {
+            Ok(EdgeTaskTranscriptItem {
+                seg_index: row.get(0)?,
+                start_ms: row.get(1)?,
+                end_ms: row.get(2)?,
+                text: row.get(3)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn load_violations(db: &DbState, task_id: &str) -> Result<Vec<EdgeTaskResultViolationItem>> {
+    let conn = db
+        .conn
+        .lock()
+        .map_err(|err| anyhow::anyhow!("DB_WRITE_FAILED: {}", err))?;
+    let mut stmt = conn.prepare(
+        "SELECT word, category, severity, context, start_ms, end_ms, seg_index
+         FROM violations WHERE task_id = ?1 ORDER BY id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![task_id], |row| {
+            Ok(EdgeTaskResultViolationItem {
+                word: row.get(0)?,
+                category: row.get(1)?,
+                severity: row.get(2)?,
+                context: row.get(3)?,
+                start_ms: row.get(4)?,
+                end_ms: row.get(5)?,
+                seg_index: row.get(6)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 fn trim_optional(value: Option<String>) -> Option<String> {
@@ -831,10 +1024,12 @@ fn is_in_schedule_window(window: &EdgeScheduleWindow, now: chrono::DateTime<Loca
 #[cfg(test)]
 mod tests {
     use super::{
-        format_status_error, is_in_schedule_window, map_local_status_to_center_status, normalize_path,
-        EdgeAgentConfig, EdgeScheduleWindow, LocalTaskSnapshot,
+        build_result_payload, format_status_error, is_in_schedule_window, map_local_status_to_center_status,
+        normalize_path, EdgeAgentConfig, EdgeScheduleWindow, LocalTaskSnapshot, TrackedEdgeTask,
     };
+    use crate::db::{schema, DbState};
     use chrono::{Local, TimeZone};
+    use rusqlite::params;
 
     #[test]
     fn schedule_window_supports_overnight_range() {
@@ -902,5 +1097,64 @@ mod tests {
     #[test]
     fn normalize_path_is_case_insensitive_windows_style() {
         assert_eq!(normalize_path(r"D:\Videos\Test.mp4"), "d:/videos/test.mp4");
+    }
+
+    #[test]
+    fn build_result_payload_uses_local_outputs_and_identity_fields() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory db");
+        schema::apply_pragmas(&conn).expect("apply pragmas");
+        schema::create_tables(&conn).expect("create tables");
+        conn.execute(
+            "INSERT INTO tasks (
+                id, file_path, file_name, file_size, status, model, word_lib_ver, violation_cnt,
+                max_violation_severity, created_at, updated_at, retry_count
+             ) VALUES (?1, ?2, ?3, ?4, 'succeeded', ?5, ?6, 1, 3, ?7, ?7, 0)",
+            params![
+                "task-7c",
+                r"D:\clips\demo.mp4",
+                "demo.mp4",
+                123_i64,
+                "medium",
+                "wordlib-v1",
+                "2026-04-08T20:00:00Z"
+            ],
+        )
+        .expect("insert task");
+        conn.execute(
+            "INSERT INTO transcripts (task_id, seg_index, start_ms, end_ms, text) VALUES (?1, 0, 0, 1000, ?2)",
+            params!["task-7c", "第一句"],
+        )
+        .expect("insert transcript");
+        conn.execute(
+            "INSERT INTO violations (task_id, word, category, severity, context, start_ms, end_ms, seg_index)
+             VALUES (?1, ?2, ?3, ?4, ?5, 100, 500, 0)",
+            params!["task-7c", "违规词", "custom", 3_i64, "第一句"],
+        )
+        .expect("insert violation");
+
+        let db = DbState::new(conn);
+        let tracked = TrackedEdgeTask {
+            task_id: "task-7c".into(),
+            node_id: "edge-01".into(),
+            video_path: r"D:\clips\demo.mp4".into(),
+            normalized_video_path: "d:/clips/demo.mp4".into(),
+            file_size: Some(123),
+            file_mtime: Some("2026-04-08T20:00:00".into()),
+            requested_model: Some("medium".into()),
+            last_reported_status: Some("completed".into()),
+            result_uploaded: false,
+        };
+
+        let payload = build_result_payload(&db, &tracked).expect("build result payload");
+        assert_eq!(payload.node_id, "edge-01");
+        assert_eq!(payload.normalized_video_path, "d:/clips/demo.mp4");
+        assert_eq!(payload.file_size, 123);
+        assert_eq!(payload.file_mtime, "2026-04-08T20:00:00");
+        assert_eq!(payload.wordlist_version.as_deref(), Some("wordlib-v1"));
+        assert_eq!(payload.violations_count, 1);
+        assert_eq!(payload.max_severity, 3);
+        assert_eq!(payload.transcripts.len(), 1);
+        assert_eq!(payload.transcripts[0].text, "第一句");
+        assert_eq!(payload.violations[0].word, "违规词");
     }
 }
