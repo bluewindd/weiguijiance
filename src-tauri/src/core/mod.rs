@@ -1,8 +1,9 @@
+pub mod edge_agent;
 pub mod faster_whisper;
 pub mod ffmpeg;
 pub mod model_manager;
-pub mod task_queue;
 pub mod t2s;
+pub mod task_queue;
 pub mod whisper;
 pub mod word_library;
 pub mod word_matcher;

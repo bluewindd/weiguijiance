@@ -30,6 +30,7 @@ pub fn run() {
             app.manage(db_state);
             app.manage(queue_state);
             log::info!("database initialized at {}", db_path.display());
+            core::edge_agent::maybe_start_background_agent();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -57,4 +58,14 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+pub fn run_edge_agent_headless() {
+    let _ = env_logger::builder().is_test(false).try_init();
+    match core::edge_agent::run_headless_agent() {
+        Ok(()) => {}
+        Err(err) => {
+            log::error!("edge agent exited with error: {}", err);
+        }
+    }
 }
