@@ -38,3 +38,4 @@ rfd = "0.15"
 encoding_rs = "0.8"
 aho-corasick = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sysinfo = "0.30"

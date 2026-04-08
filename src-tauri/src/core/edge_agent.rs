@@ -11,7 +11,9 @@ use std::env;
 use std::fs;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
+use sysinfo::System;
 use tokio::runtime::Builder;
 use tokio::time::sleep;
 
@@ -19,6 +21,10 @@ const CONFIG_ENV_KEY: &str = "VIDEO_GUARD_EDGE_AGENT_CONFIG";
 const AUTOSTART_ENV_KEY: &str = "VIDEO_GUARD_AGENT_AUTOSTART";
 const DEFAULT_HEARTBEAT_INTERVAL_SEC: u64 = 30;
 const DEFAULT_CLAIM_BATCH_SIZE: u32 = 1;
+const CPU_LIMIT_PERCENT: f32 = 60.0;
+const MEMORY_LIMIT_PERCENT: f32 = 75.0;
+const GPU_LIMIT_PERCENT: f32 = 70.0;
+const GPU_VRAM_LIMIT_PERCENT: f32 = 75.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -465,22 +471,35 @@ fn collect_resource_snapshot(config: &EdgeAgentConfig, db: &DbState) -> Result<E
     let now = chrono::Utc::now().to_rfc3339();
     let running_tasks = count_active_tasks(db)? as u32;
     let in_schedule_window = is_in_schedule_window(&config.schedule_window, Local::now());
+    let (cpu_percent, memory_percent) = collect_cpu_memory_metrics();
+    let (gpu_percent, gpu_vram_percent, gpu_vram_used_mb, gpu_vram_total_mb) =
+        collect_nvidia_metrics(config.gpu_vram_mb_override);
+    let resources_over_limit = exceeds_limit(cpu_percent, CPU_LIMIT_PERCENT)
+        || exceeds_limit(memory_percent, MEMORY_LIMIT_PERCENT)
+        || exceeds_limit(gpu_percent, GPU_LIMIT_PERCENT)
+        || exceeds_limit(gpu_vram_percent, GPU_VRAM_LIMIT_PERCENT);
+
     Ok(EdgeResourceSnapshot {
-        cpu_percent: None,
-        memory_percent: None,
-        gpu_percent: None,
-        gpu_vram_percent: None,
-        gpu_vram_used_mb: None,
-        gpu_vram_total_mb: config.gpu_vram_mb_override,
+        cpu_percent,
+        memory_percent,
+        gpu_percent,
+        gpu_vram_percent,
+        gpu_vram_used_mb,
+        gpu_vram_total_mb,
         running_tasks,
-        is_busy: running_tasks > 0,
+        is_busy: running_tasks > 0 || resources_over_limit,
         in_schedule_window,
         collected_at: now,
     })
 }
 
 fn should_claim_more_tasks(resource: &EdgeResourceSnapshot) -> bool {
-    resource.in_schedule_window && !resource.is_busy && resource.running_tasks == 0
+    resource.in_schedule_window
+        && resource.running_tasks == 0
+        && !exceeds_limit(resource.cpu_percent, CPU_LIMIT_PERCENT)
+        && !exceeds_limit(resource.memory_percent, MEMORY_LIMIT_PERCENT)
+        && !exceeds_limit(resource.gpu_percent, GPU_LIMIT_PERCENT)
+        && !exceeds_limit(resource.gpu_vram_percent, GPU_VRAM_LIMIT_PERCENT)
 }
 
 async fn claim_and_enqueue_tasks(
@@ -825,6 +844,56 @@ fn agent_state_path() -> Result<PathBuf> {
     Ok(crate::db::app_data_dir()?.join("edge_agent_state.json"))
 }
 
+fn collect_cpu_memory_metrics() -> (Option<f32>, Option<f32>) {
+    let mut system = System::new_all();
+    system.refresh_all();
+    let cpu_percent = Some(system.global_cpu_info().cpu_usage());
+    let total_memory = system.total_memory();
+    let used_memory = system.used_memory();
+    let memory_percent = if total_memory > 0 {
+        Some((used_memory as f32 / total_memory as f32) * 100.0)
+    } else {
+        None
+    };
+    (cpu_percent, memory_percent)
+}
+
+fn collect_nvidia_metrics(total_override: Option<u64>) -> (Option<f32>, Option<f32>, Option<u64>, Option<u64>) {
+    let output = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=utilization.gpu,memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
+        .output();
+    let Ok(output) = output else {
+        return (None, None, None, total_override);
+    };
+    if !output.status.success() {
+        return (None, None, None, total_override);
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let Some(first_line) = stdout.lines().next() else {
+        return (None, None, None, total_override);
+    };
+    let parts = first_line.split(',').map(|part| part.trim()).collect::<Vec<_>>();
+    if parts.len() < 3 {
+        return (None, None, None, total_override);
+    }
+
+    let gpu_percent = parts[0].parse::<f32>().ok();
+    let gpu_vram_used_mb = parts[1].parse::<u64>().ok();
+    let gpu_vram_total_mb = parts[2].parse::<u64>().ok().or(total_override);
+    let gpu_vram_percent = match (gpu_vram_used_mb, gpu_vram_total_mb) {
+        (Some(used), Some(total)) if total > 0 => Some((used as f32 / total as f32) * 100.0),
+        _ => None,
+    };
+    (gpu_percent, gpu_vram_percent, gpu_vram_used_mb, gpu_vram_total_mb)
+}
+
+fn exceeds_limit(value: Option<f32>, limit: f32) -> bool {
+    value.map(|current| current >= limit).unwrap_or(false)
+}
+
 fn build_result_payload(db: &DbState, tracked: &TrackedEdgeTask) -> Result<EdgeTaskResultRequest> {
     let transcripts = load_transcripts(db, &tracked.task_id)?;
     let violations = load_violations(db, &tracked.task_id)?;
@@ -1025,7 +1094,8 @@ fn is_in_schedule_window(window: &EdgeScheduleWindow, now: chrono::DateTime<Loca
 mod tests {
     use super::{
         build_result_payload, format_status_error, is_in_schedule_window, map_local_status_to_center_status,
-        normalize_path, EdgeAgentConfig, EdgeScheduleWindow, LocalTaskSnapshot, TrackedEdgeTask,
+        normalize_path, should_claim_more_tasks, EdgeAgentConfig, EdgeResourceSnapshot, EdgeScheduleWindow,
+        LocalTaskSnapshot, TrackedEdgeTask,
     };
     use crate::db::{schema, DbState};
     use chrono::{Local, TimeZone};
@@ -1156,5 +1226,36 @@ mod tests {
         assert_eq!(payload.transcripts.len(), 1);
         assert_eq!(payload.transcripts[0].text, "第一句");
         assert_eq!(payload.violations[0].word, "违规词");
+    }
+
+    #[test]
+    fn resource_gate_rejects_threshold_boundary() {
+        let blocked = EdgeResourceSnapshot {
+            cpu_percent: Some(60.0),
+            memory_percent: Some(20.0),
+            gpu_percent: Some(10.0),
+            gpu_vram_percent: Some(10.0),
+            gpu_vram_used_mb: Some(100),
+            gpu_vram_total_mb: Some(1000),
+            running_tasks: 0,
+            is_busy: true,
+            in_schedule_window: true,
+            collected_at: "2026-04-08T20:00:00Z".into(),
+        };
+        let allowed = EdgeResourceSnapshot {
+            cpu_percent: Some(59.9),
+            memory_percent: Some(74.9),
+            gpu_percent: Some(69.9),
+            gpu_vram_percent: Some(74.9),
+            gpu_vram_used_mb: Some(749),
+            gpu_vram_total_mb: Some(1000),
+            running_tasks: 0,
+            is_busy: false,
+            in_schedule_window: true,
+            collected_at: "2026-04-08T20:00:00Z".into(),
+        };
+
+        assert!(!should_claim_more_tasks(&blocked));
+        assert!(should_claim_more_tasks(&allowed));
     }
 }

@@ -58,3 +58,24 @@ The center overwrite key is:
 - `node_id + normalized_video_path + file_size + file_mtime`
 
 So same-version re-upload overwrites, while same-name-different-path does not.
+
+## Phase 7D Extension
+
+The edge agent now collects and reports:
+
+- CPU usage
+- memory usage
+- NVIDIA GPU usage when `nvidia-smi` is available
+- NVIDIA VRAM usage when `nvidia-smi` is available
+
+Claim is refused locally when any of these thresholds are hit:
+
+- CPU `>= 60`
+- memory `>= 75`
+- GPU `>= 70`
+- VRAM `>= 75`
+
+The edge agent also refuses claim when:
+
+- outside schedule window
+- local queued/running task already exists
