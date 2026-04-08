@@ -30,3 +30,32 @@ powershell -ExecutionPolicy Bypass -File tests\phase9_smoke_backend.ps1 -RepoRoo
 ### 下一步
 
 - 进入 Phase 9D 夜间试运行执行清单与观测指标固化。
+
+## Phase 9D：夜间试运行（边缘侧执行前清单）
+
+日期：2026-04-08
+
+### 已完成
+
+- 通过 `cargo test edge_agent` 验证夜间时间窗逻辑（19:00~09:00 跨日窗口）。
+- 提供 `--edge-agent-self-check` 生成现场自检报告，便于夜间值守排障。
+
+### 执行命令
+
+```powershell
+cargo test edge_agent -- --nocapture
+weiguijiance.exe --edge-agent-self-check
+weiguijiance.exe --edge-agent-print-paths
+```
+
+### 夜间实跑前检查
+
+1. `edge_agent.json` 的 `schedule_window.enabled=true`。
+2. `center_api_base` 指向中心局域网地址。
+3. 自检报告存在：`%LOCALAPPDATA%\violation-detector\edge-agent-self-check.json`。
+4. 日志文件存在：`%LOCALAPPDATA%\violation-detector\logs\edge-agent.log`。
+
+### Hard Blocker（真实夜间实跑）
+
+1. 需要真实剪辑机开机与任务计划/服务权限。
+2. 需要真实中心 API Key 与局域网连通性。
