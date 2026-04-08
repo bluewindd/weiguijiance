@@ -1,5 +1,31 @@
 # Phase 9 实施日志（边缘仓）
 
+## Phase 9B：边缘节点部署准备（无开发环境运行）
+
+日期：2026-04-08
+
+### 已完成
+
+- headless agent 入口确认：`weiguijiance.exe --edge-agent`
+- 新增实机排障入口：
+  - `--edge-agent-print-paths`（输出配置/状态/日志/报告路径到日志）
+  - `--edge-agent-self-check`（生成本机自检报告 JSON）
+- headless 运行日志落地：
+  - `%LOCALAPPDATA%\violation-detector\logs\edge-agent.log`
+- 自检报告落地：
+  - `%LOCALAPPDATA%\violation-detector\edge-agent-self-check.json`
+
+### 执行命令
+
+```powershell
+cargo +1.90.0 run --manifest-path src-tauri\Cargo.toml -- --edge-agent-print-paths
+cargo +1.90.0 run --manifest-path src-tauri\Cargo.toml -- --edge-agent-self-check
+```
+
+### 结果
+
+- 命令均可执行，路径与自检报告可在 `%LOCALAPPDATA%\violation-detector` 观察到。
+
 ## Phase 9C：最小联调（本机预检）
 
 日期：2026-04-08
@@ -59,3 +85,28 @@ weiguijiance.exe --edge-agent-print-paths
 
 1. 需要真实剪辑机开机与任务计划/服务权限。
 2. 需要真实中心 API Key 与局域网连通性。
+
+## Phase 9E：边缘侧参数建议（V1）
+
+日期：2026-04-08
+
+### 建议定版
+
+1. 默认运行模式
+   - 背景模式：`--edge-agent`
+   - UI 与后台并行互不阻塞
+2. 默认节奏
+   - `heartbeat_interval_sec=30`
+   - 工作时间窗：`19:00 ~ 次日 09:00`
+3. 资源门控
+   - CPU/内存/GPU/显存按中心门限协同阻塞 claim
+   - 发现 `outside_schedule_window` / `*_threshold` 统一写入日志
+4. 模型策略
+   - `preferred_model=auto`
+   - 按显存与 GPU 型号自动降级，保障可运行优先
+
+### 验收结论（截至 2026-04-08）
+
+- ✅ 边缘实机运行前置能力（路径可见、自检可见、日志可见）完成
+- ✅ 本地测试与 smoke 通过
+- ⛔ 真实剪辑机安装/自启动/夜间试跑仍需现场权限（hard blocker）
