@@ -46,6 +46,8 @@ pub struct SubmitTasksResult {
     pub queued_count: usize,
     pub reused_count: usize,
     pub pending_existing_count: usize,
+    pub submit_mode: String,
+    pub word_lib_version: String,
 }
 
 #[tauri::command]
@@ -55,6 +57,7 @@ pub async fn submit_tasks(
     file_paths: Vec<String>,
     model: String,
     mode: Option<String>,
+    submit_mode: Option<String>,
 ) -> Result<SubmitTasksResult, String> {
     if file_paths.is_empty() {
         return Ok(SubmitTasksResult {
@@ -62,6 +65,8 @@ pub async fn submit_tasks(
             queued_count: 0,
             reused_count: 0,
             pending_existing_count: 0,
+            submit_mode: "smart_detect".into(),
+            word_lib_version: "".into(),
         });
     }
     for p in &file_paths {
@@ -75,13 +80,31 @@ pub async fn submit_tasks(
     } else {
         model.clone()
     };
+    let submit_mode = submit_mode.unwrap_or_else(|| "smart_detect".to_string());
+    let word_lib = crate::core::word_library::load_word_library_cached(false)
+        .await
+        .map_err(|e| e.to_string())?;
+    let detection_scope = if mode == "transcribe" { "transcribe" } else { "audio" };
+    let policy_signature = crate::core::edge_agent::compute_policy_signature(
+        Some(word_lib.version.as_str()),
+        Some(model_for_task.as_str()),
+        Some(detection_scope),
+    );
 
     let inserted: SubmitInsertResult = {
         let conn = db_state
             .conn
             .lock()
             .map_err(|e| format!("DB_WRITE_FAILED: {}", e))?;
-        let inserted = insert_or_reuse_tasks(&conn, &file_paths, &model_for_task).map_err(|e| e.to_string())?;
+        let inserted = insert_or_reuse_tasks(
+            &conn,
+            &file_paths,
+            &model_for_task,
+            &word_lib.version,
+            &policy_signature,
+            &submit_mode,
+        )
+        .map_err(|e| e.to_string())?;
         let _ = archive_terminal_tasks_over_limit(&conn, 300);
         inserted
     };
@@ -97,6 +120,8 @@ pub async fn submit_tasks(
         queued_count: inserted.queued_ids.len(),
         reused_count: inserted.reused_ids.len(),
         pending_existing_count: inserted.pending_existing_ids.len(),
+        submit_mode,
+        word_lib_version: word_lib.version,
     })
 }
 

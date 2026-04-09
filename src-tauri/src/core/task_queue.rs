@@ -840,6 +840,19 @@ async fn run_single_attempt(
             error_msg: None,
         },
     );
+    if task_id.starts_with("manual-") {
+        if let Err(err) = crate::core::edge_agent::report_manual_task_result(&db, task_id, model).await {
+            if let Ok(conn) = db.conn.lock() {
+                let _ = insert_task_log(
+                    &conn,
+                    task_id,
+                    "center-report",
+                    "warn",
+                    &format!("manual result report skipped/failed: {}", err),
+                );
+            }
+        }
+    }
     Ok(())
 }
 

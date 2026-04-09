@@ -1,16 +1,18 @@
-import type { LocalFile } from "../types";
+import type { LocalFile, SubmitMode } from "../types";
 
 type WorkspaceUploadPanelProps = {
   dragOver: boolean;
   model: "small" | "large-v3-turbo";
   asrEngine?: "whisper-cli" | "faster-whisper";
   taskMode: "detect" | "transcribe";
+  submitMode: SubmitMode;
   submitting: boolean;
   files: LocalFile[];
   onDragOverChange: (value: boolean) => void;
   onDropHint: () => void;
   onPickFiles: () => void;
   onStart: () => void;
+  onSubmitModeChange: (value: SubmitMode) => void;
   pathBatchInput: string;
   pathScanRecursive: boolean;
   scanningPaths: boolean;
@@ -27,12 +29,14 @@ export function WorkspaceUploadPanel({
   model,
   asrEngine,
   taskMode,
+  submitMode,
   submitting,
   files,
   onDragOverChange,
   onDropHint,
   onPickFiles,
   onStart,
+  onSubmitModeChange,
   pathBatchInput,
   pathScanRecursive,
   scanningPaths,
@@ -67,6 +71,11 @@ export function WorkspaceUploadPanel({
           当前模型：{model} ｜ ASR引擎：{asrEngine ?? "whisper-cli"} ｜ 当前模式：
           {taskMode === "detect" ? "违规检测" : "仅转写"}
         </span>
+        <select value={submitMode} onChange={(e) => onSubmitModeChange(e.target.value as SubmitMode)}>
+          <option value="smart_detect">智能检测</option>
+          <option value="force_recheck">强制重检</option>
+          <option value="failed_retry">失败重试</option>
+        </select>
         <button type="button" onClick={onOpenSettings}>
           去设置修改
         </button>

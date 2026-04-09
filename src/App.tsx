@@ -9,6 +9,7 @@ import type {
   LocalFile,
   ScanMediaResult,
   SharedUpdateInfo,
+  SubmitMode,
   Task,
   TaskPage,
   TaskPerfMetric,
@@ -51,6 +52,8 @@ type SubmitTasksResult = {
   queuedCount: number;
   reusedCount: number;
   pendingExistingCount: number;
+  submitMode: string;
+  wordLibVersion: string;
 };
 
 const ACCEPTED_EXTS = new Set(["mp4", "mov", "avi", "mkv", "mp3", "wav"]);
@@ -139,6 +142,7 @@ export default function App() {
   const [perfMetrics, setPerfMetrics] = useState<TaskPerfMetric[]>([]);
   const [model, setModel] = useState<"small" | "large-v3-turbo">("small");
   const [taskMode, setTaskMode] = useState<"detect" | "transcribe">("detect");
+  const [submitMode, setSubmitMode] = useState<SubmitMode>("smart_detect");
   const [dragOver, setDragOver] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
@@ -536,10 +540,15 @@ export default function App() {
     }
     setSubmitting(true);
     try {
-      const result = await invoke<SubmitTasksResult>("submit_tasks", { filePaths: paths, model, mode: taskMode });
+      const result = await invoke<SubmitTasksResult>("submit_tasks", {
+        filePaths: paths,
+        model,
+        mode: taskMode,
+        submitMode,
+      });
       setFiles([]);
       showInfo(
-        `任务处理完成：新排队 ${result.queuedCount}，复用历史 ${result.reusedCount}，已有在途 ${result.pendingExistingCount}`,
+        `任务处理完成：模式 ${result.submitMode}｜新排队 ${result.queuedCount}，复用历史 ${result.reusedCount}，已有在途 ${result.pendingExistingCount}｜词库 ${result.wordLibVersion || "-"}`,
       );
       await refreshTasks();
     } catch (e) {
@@ -727,6 +736,15 @@ export default function App() {
     }
   };
 
+  const handleRefreshWordLibrary = async () => {
+    try {
+      const result = await invoke<{ version: string; source: string; wordCount: number }>("refresh_word_library");
+      showInfo(`词库已刷新：${result.source} / 版本 ${result.version} / ${result.wordCount} 词`);
+    } catch (e) {
+      showError(String(e));
+    }
+  };
+
   const handleInstallUpdate = async () => {
     if (!updateInfo?.installerPath) {
       showError("未找到可安装更新包");
@@ -871,6 +889,9 @@ export default function App() {
           <h1>元盟商贸 · 违规词检测</h1>
           <span className={`backend backend-${backendStatus}`}>{backendText}</span>
         </div>
+        <button className="ghost-btn" type="button" onClick={() => void handleRefreshWordLibrary()}>
+          刷新词库
+        </button>
         <button className="ghost-btn" type="button" onClick={() => setSettingsOpen(true)}>
           设置
         </button>
@@ -903,12 +924,14 @@ export default function App() {
           model={model}
           asrEngine={appSettings.asrEngine}
           taskMode={taskMode}
+          submitMode={submitMode}
           submitting={submitting}
           files={files}
           onDragOverChange={setDragOver}
           onDropHint={() => showInfo("请直接把文件拖到窗口内，或使用“选择文件”按钮")}
           onPickFiles={() => void handlePickFiles()}
           onStart={() => void handleStartDetect()}
+          onSubmitModeChange={setSubmitMode}
           pathBatchInput={pathBatchInput}
           pathScanRecursive={pathScanRecursive}
           scanningPaths={scanningPathBatch}

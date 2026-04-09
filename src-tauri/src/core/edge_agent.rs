@@ -6,6 +6,7 @@ use reqwest::Client;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -189,11 +190,49 @@ struct EdgeTaskResultRequest {
     model_name: Option<String>,
     requested_model: Option<String>,
     wordlist_version: Option<String>,
+    trigger_source: Option<String>,
+    execution_mode: Option<String>,
+    detection_scope: Option<String>,
+    policy_signature: Option<String>,
+    engine_version: Option<String>,
+    rule_pack_version: Option<String>,
     max_severity: i64,
     violations_count: i64,
     transcripts: Vec<EdgeTaskTranscriptItem>,
     violations: Vec<EdgeTaskResultViolationItem>,
     full_text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EdgeManualScanResultItem {
+    node_id: String,
+    editor_name: Option<String>,
+    filename: String,
+    video_path: String,
+    normalized_video_path: String,
+    file_size: i64,
+    file_mtime: String,
+    file_hash: Option<String>,
+    detect_time: String,
+    model_name: Option<String>,
+    wordlist_version: Option<String>,
+    trigger_source: Option<String>,
+    execution_mode: Option<String>,
+    detection_scope: Option<String>,
+    policy_signature: Option<String>,
+    engine_version: Option<String>,
+    rule_pack_version: Option<String>,
+    max_severity: i64,
+    violations_count: i64,
+    transcripts: Vec<EdgeTaskTranscriptItem>,
+    violations: Vec<EdgeTaskResultViolationItem>,
+    full_text: String,
+    status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EdgeManualScanBatchRequest {
+    results: Vec<EdgeManualScanResultItem>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1023,6 +1062,21 @@ async fn post_task_result(
     Ok(())
 }
 
+async fn post_manual_scan_batch(
+    client: &Client,
+    config: &EdgeAgentConfig,
+    payload: &EdgeManualScanBatchRequest,
+) -> Result<()> {
+    let response = client
+        .post(format!("{}/api/edge/results/batch", config.center_api_base))
+        .headers(build_headers(config)?)
+        .json(payload)
+        .send()
+        .await?;
+    let _ = parse_success_response(response).await?;
+    Ok(())
+}
+
 fn build_headers(config: &EdgeAgentConfig) -> Result<reqwest::header::HeaderMap> {
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(api_key) = config.api_key.as_ref().filter(|value| !value.trim().is_empty()) {
@@ -1151,6 +1205,14 @@ fn build_result_payload(db: &DbState, tracked: &TrackedEdgeTask) -> Result<EdgeT
         .and_then(|value| value.to_str())
         .unwrap_or(tracked.video_path.as_str())
         .to_string();
+    let model_name = tracked.local_model.clone().or_else(|| tracked.requested_model.clone());
+    let wordlist_version = load_wordlist_version(db, &tracked.task_id)?;
+    let detection_scope = Some("audio".to_string());
+    let policy_signature = Some(compute_policy_signature(
+        wordlist_version.as_deref(),
+        model_name.as_deref(),
+        detection_scope.as_deref(),
+    ));
 
     Ok(EdgeTaskResultRequest {
         node_id: tracked.node_id.clone(),
@@ -1161,15 +1223,106 @@ fn build_result_payload(db: &DbState, tracked: &TrackedEdgeTask) -> Result<EdgeT
         file_mtime,
         file_hash: None,
         detect_time: chrono::Utc::now().to_rfc3339(),
-        model_name: tracked.local_model.clone().or_else(|| tracked.requested_model.clone()),
+        model_name,
         requested_model: tracked.requested_model.clone(),
-        wordlist_version: load_wordlist_version(db, &tracked.task_id)?,
+        wordlist_version,
+        trigger_source: Some("edge_auto".to_string()),
+        execution_mode: Some("edge_distributed".to_string()),
+        detection_scope,
+        policy_signature,
+        engine_version: None,
+        rule_pack_version: None,
         max_severity,
         violations_count: violations.len() as i64,
         transcripts,
         violations,
         full_text,
     })
+}
+
+pub async fn report_manual_task_result(db: &DbState, task_id: &str, model_name: &str) -> Result<()> {
+    let (config, _) = EdgeAgentConfig::load_or_create()?;
+    if config.center_api_base.trim().is_empty() {
+        return Ok(());
+    }
+
+    let task_row = {
+        let conn = db
+            .conn
+            .lock()
+            .map_err(|err| anyhow::anyhow!("DB_WRITE_FAILED: {}", err))?;
+        conn
+            .query_row(
+                "SELECT file_path, file_name, file_size, file_mtime, word_lib_ver, COALESCE(max_violation_severity, 0)
+                 FROM tasks WHERE id = ?1 LIMIT 1",
+                params![task_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                },
+            )
+            .optional()?
+    };
+
+    let Some((video_path, filename, file_size_opt, file_mtime_opt, wordlist_version, max_severity)) = task_row else {
+        return Ok(());
+    };
+
+    let tracked = TrackedEdgeTask {
+        task_id: task_id.to_string(),
+        node_id: config.effective_node_id(),
+        video_path: video_path.clone(),
+        normalized_video_path: normalize_video_path(&video_path),
+        file_size: file_size_opt,
+        file_mtime: file_mtime_opt,
+        requested_model: Some(model_name.to_string()),
+        local_model: Some(model_name.to_string()),
+        last_reported_status: Some("succeeded".to_string()),
+        result_uploaded: false,
+    };
+    let transcripts = load_transcripts(db, task_id)?;
+    let violations = load_violations(db, task_id)?;
+    let full_text = transcripts.iter().map(|item| item.text.clone()).collect::<Vec<_>>().join("\n");
+    let (file_size, file_mtime) = resolve_file_identity(&tracked)?;
+    let detection_scope = Some("audio".to_string());
+    let payload = EdgeManualScanBatchRequest {
+        results: vec![EdgeManualScanResultItem {
+            node_id: config.effective_node_id(),
+            editor_name: config.editor_name.clone(),
+            filename,
+            video_path: video_path.clone(),
+            normalized_video_path: normalize_video_path(&video_path),
+            file_size,
+            file_mtime,
+            file_hash: None,
+            detect_time: chrono::Utc::now().to_rfc3339(),
+            model_name: Some(model_name.to_string()),
+            wordlist_version: wordlist_version.clone(),
+            trigger_source: Some("edge_manual".to_string()),
+            execution_mode: Some("hybrid".to_string()),
+            detection_scope: detection_scope.clone(),
+            policy_signature: Some(compute_policy_signature(
+                wordlist_version.as_deref(),
+                Some(model_name),
+                detection_scope.as_deref(),
+            )),
+            engine_version: None,
+            rule_pack_version: None,
+            max_severity,
+            violations_count: violations.len() as i64,
+            transcripts,
+            violations,
+            full_text,
+            status: "completed".to_string(),
+        }],
+    };
+    post_manual_scan_batch(&Client::new(), &config, &payload).await
 }
 
 fn resolve_file_identity(tracked: &TrackedEdgeTask) -> Result<(i64, String)> {
@@ -1185,6 +1338,10 @@ fn resolve_file_identity(tracked: &TrackedEdgeTask) -> Result<(i64, String)> {
             .unwrap_or_else(|| chrono::Utc::now().to_rfc3339())
     });
     Ok((tracked.file_size.unwrap_or(metadata.len() as i64), file_mtime))
+}
+
+fn normalize_video_path(value: &str) -> String {
+    value.trim().replace('\\', "/").to_lowercase()
 }
 
 fn load_wordlist_version(db: &DbState, task_id: &str) -> Result<Option<String>> {
@@ -1468,6 +1625,10 @@ mod tests {
         assert_eq!(payload.file_size, 123);
         assert_eq!(payload.file_mtime, "2026-04-08T20:00:00");
         assert_eq!(payload.wordlist_version.as_deref(), Some("wordlib-v1"));
+        assert_eq!(payload.trigger_source.as_deref(), Some("edge_auto"));
+        assert_eq!(payload.execution_mode.as_deref(), Some("edge_distributed"));
+        assert_eq!(payload.detection_scope.as_deref(), Some("audio"));
+        assert!(payload.policy_signature.as_deref().unwrap_or("").len() >= 32);
         assert_eq!(payload.violations_count, 1);
         assert_eq!(payload.max_severity, 3);
         assert_eq!(payload.transcripts.len(), 1);
@@ -1601,4 +1762,22 @@ mod tests {
         assert_eq!(parsed["config"]["heartbeat_interval_sec"].is_number(), true);
         assert_eq!(parsed["local_claim_gate"]["reasons"].is_array(), true);
     }
+}
+
+pub fn compute_policy_signature(
+    wordlist_version: Option<&str>,
+    model_name: Option<&str>,
+    detection_scope: Option<&str>,
+) -> String {
+    let payload = serde_json::json!({
+        "wordlist_version": wordlist_version.unwrap_or(""),
+        "model_name": model_name.unwrap_or(""),
+        "detection_scope": detection_scope.unwrap_or("audio"),
+        "engine_version": "",
+        "rule_pack_version": "",
+    });
+    let encoded = payload.to_string();
+    let mut hasher = Sha256::new();
+    hasher.update(encoded.as_bytes());
+    format!("{:x}", hasher.finalize())
 }

@@ -1,5 +1,6 @@
 use anyhow::{anyhow, bail, Result};
 use lazy_static::lazy_static;
+use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
@@ -97,7 +98,7 @@ pub fn read_and_validate(path: &Path, source: &str) -> Result<WordLibrary> {
 }
 
 pub async fn load_word_library() -> Result<WordLibrary> {
-    if let Ok(lib) = read_and_validate(Path::new(SHARED_WORD_LIBRARY_PATH), "shared") {
+    if let Ok(lib) = load_from_center().await {
         let _ = save_local_cache(&lib);
         return Ok(lib);
     }
@@ -107,8 +108,83 @@ pub async fn load_word_library() -> Result<WordLibrary> {
         return Ok(lib);
     }
 
+    if let Ok(lib) = read_and_validate(Path::new(SHARED_WORD_LIBRARY_PATH), "shared") {
+        let _ = save_local_cache(&lib);
+        return Ok(lib);
+    }
+
     let default_path = bundled_default_path();
     read_and_validate(&default_path, "default")
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct CenterWordlistConfig {
+    center_api_base: Option<String>,
+    api_key: Option<String>,
+}
+
+async fn load_from_center() -> Result<WordLibrary> {
+    let config = load_center_config()?;
+    let base = config
+        .center_api_base
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .trim_end_matches('/')
+        .to_string();
+    if base.is_empty() {
+        bail!("WORD_LIB_CENTER_UNAVAILABLE: center_api_base missing");
+    }
+
+    let mut headers = HeaderMap::new();
+    if let Some(api_key) = config.api_key.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        headers.insert(
+            "X-API-Key",
+            HeaderValue::from_str(api_key).map_err(|e| anyhow!("WORD_LIB_CENTER_UNAVAILABLE: invalid api key: {}", e))?,
+        );
+    }
+
+    let response = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()?
+        .get(format!("{}/api/edge/wordlist", base))
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| anyhow!("WORD_LIB_CENTER_UNAVAILABLE: {}", e))?;
+
+    if !response.status().is_success() {
+        bail!("WORD_LIB_CENTER_UNAVAILABLE: http {}", response.status());
+    }
+
+    let payload: serde_json::Value = response.json().await?;
+    let words = payload
+        .get("words")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .ok_or_else(|| anyhow!("WORD_LIB_CENTER_UNAVAILABLE: invalid words payload"))?;
+    let version = payload
+        .get("version")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("WORD_LIB_CENTER_UNAVAILABLE: missing version"))?;
+
+    let normalized = serde_json::json!({
+        "version": version,
+        "updated_by": "center-api",
+        "words": words,
+    });
+    let mut lib = parse_library(&normalized.to_string())?;
+    lib.source = "center".to_string();
+    lib.sha256 = calculate_sha256(normalized.to_string().as_bytes());
+    Ok(lib)
+}
+
+fn load_center_config() -> Result<CenterWordlistConfig> {
+    let config_path = crate::db::app_data_dir()?.join("edge_agent.json");
+    let content = fs::read_to_string(&config_path)
+        .map_err(|e| anyhow!("WORD_LIB_CENTER_UNAVAILABLE: {} ({})", e, config_path.display()))?;
+    serde_json::from_str::<CenterWordlistConfig>(&content)
+        .map_err(|e| anyhow!("WORD_LIB_CENTER_UNAVAILABLE: invalid config: {}", e))
 }
 
 pub async fn load_word_library_cached(force_refresh: bool) -> Result<WordLibrary> {

@@ -1,4 +1,5 @@
 export type TaskStatus = "queued" | "running" | "succeeded" | "failed" | "canceled";
+export type SubmitMode = "smart_detect" | "force_recheck" | "failed_retry";
 
 export interface LocalFile {
   id: string;
@@ -11,12 +12,16 @@ export interface Task {
   id: string;
   fileName: string;
   filePath: string;
+  fileSize?: number | null;
+  fileMtime?: string | null;
   status: TaskStatus;
   violationCnt: number;
   maxViolationSeverity?: number;
   retryCount: number;
   createdAt: string;
   model?: string;
+  wordLibVer?: string | null;
+  policySignature?: string | null;
   archivedAt?: string | null;
   archiveReason?: string | null;
   progress?: number;

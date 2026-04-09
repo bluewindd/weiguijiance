@@ -7,12 +7,14 @@ CREATE TABLE IF NOT EXISTS tasks (
   file_path     TEXT NOT NULL,
   file_name     TEXT NOT NULL,
   file_size     INTEGER,
+  file_mtime    TEXT,
   duration_ms   INTEGER,
   status        TEXT NOT NULL DEFAULT 'queued',
   phase         TEXT,
   backend       TEXT,
   model         TEXT,
   word_lib_ver  TEXT,
+  policy_signature TEXT,
   violation_cnt INTEGER DEFAULT 0,
   max_violation_severity INTEGER DEFAULT 0,
   created_at    TEXT NOT NULL,
@@ -127,6 +129,8 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
     ensure_table_column(conn, "tasks", "archived_at", "TEXT")?;
     ensure_table_column(conn, "tasks", "archive_reason", "TEXT")?;
     ensure_table_column(conn, "tasks", "max_violation_severity", "INTEGER DEFAULT 0")?;
+    ensure_table_column(conn, "tasks", "file_mtime", "TEXT")?;
+    ensure_table_column(conn, "tasks", "policy_signature", "TEXT")?;
     ensure_table_column(conn, "violations", "severity", "INTEGER")?;
     Ok(())
 }

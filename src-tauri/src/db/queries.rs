@@ -2,6 +2,7 @@ use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{params, types::Value, Connection, OptionalExtension};
 use serde::Serialize;
+use std::fs;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize)]
@@ -10,6 +11,8 @@ pub struct TaskRow {
     pub id: String,
     pub file_name: String,
     pub file_path: String,
+    pub file_size: Option<i64>,
+    pub file_mtime: Option<String>,
     pub status: String,
     pub phase: Option<String>,
     pub error_code: Option<String>,
@@ -19,6 +22,8 @@ pub struct TaskRow {
     pub retry_count: i64,
     pub created_at: String,
     pub model: Option<String>,
+    pub word_lib_ver: Option<String>,
+    pub policy_signature: Option<String>,
     pub archived_at: Option<String>,
     pub archive_reason: Option<String>,
 }
@@ -50,7 +55,11 @@ impl Default for TaskListQuery {
 pub struct TaskDetail {
     pub id: String,
     pub file_path: String,
+    pub file_size: Option<i64>,
+    pub file_mtime: Option<String>,
     pub model: String,
+    pub word_lib_ver: Option<String>,
+    pub policy_signature: Option<String>,
     pub status: String,
     pub created_at: String,
 }
@@ -157,8 +166,35 @@ pub struct SubmitInsertResult {
     pub pending_existing_ids: Vec<String>,
 }
 
-pub fn insert_or_reuse_tasks(conn: &Connection, file_paths: &[String], model: &str) -> Result<SubmitInsertResult> {
+fn new_local_task_id() -> String {
+    format!("manual-{}", Uuid::new_v4())
+}
+
+fn read_file_identity(file_path: &str) -> (Option<i64>, Option<String>) {
+    let metadata = match fs::metadata(file_path) {
+        Ok(v) => v,
+        Err(_) => return (None, None),
+    };
+    let size = Some(metadata.len() as i64);
+    let modified = metadata
+        .modified()
+        .ok()
+        .map(|value| chrono::DateTime::<Utc>::from(value).to_rfc3339());
+    (size, modified)
+}
+
+pub fn insert_or_reuse_tasks(
+    conn: &Connection,
+    file_paths: &[String],
+    model: &str,
+    word_lib_ver: &str,
+    policy_signature: &str,
+    submit_mode: &str,
+) -> Result<SubmitInsertResult> {
     let now = Utc::now().to_rfc3339();
+    let mode = submit_mode.trim().to_lowercase();
+    let force_recheck = mode == "force_recheck";
+    let failed_retry = mode == "failed_retry";
     let mut result = SubmitInsertResult {
         task_ids: Vec::with_capacity(file_paths.len()),
         queued_ids: Vec::new(),
@@ -166,19 +202,46 @@ pub fn insert_or_reuse_tasks(conn: &Connection, file_paths: &[String], model: &s
         pending_existing_ids: Vec::new(),
     };
     for file_path in file_paths {
-        if let Some(existing_id) = find_pending_task(conn, file_path, model)? {
-            result.task_ids.push(existing_id.clone());
-            result.pending_existing_ids.push(existing_id);
-            continue;
-        }
-        if let Some(source_id) = find_reusable_succeeded_task(conn, file_path, model)? {
-            let new_id = clone_task_outputs_as_succeeded(conn, &source_id, file_path, model, &now)?;
-            result.task_ids.push(new_id.clone());
-            result.reused_ids.push(new_id);
-            continue;
+        let (file_size, file_mtime) = read_file_identity(file_path);
+        if !force_recheck {
+            if let Some(existing_id) =
+                find_pending_task(conn, file_path, file_size, file_mtime.as_deref(), model, policy_signature)?
+            {
+                result.task_ids.push(existing_id.clone());
+                result.pending_existing_ids.push(existing_id);
+                continue;
+            }
+            if failed_retry {
+                if let Some(existing_id) =
+                    find_retryable_terminal_task(conn, file_path, file_size, file_mtime.as_deref(), model, policy_signature)?
+                {
+                    reset_task_for_retry(conn, &existing_id)?;
+                    result.task_ids.push(existing_id.clone());
+                    result.queued_ids.push(existing_id);
+                    continue;
+                }
+            }
+            if let Some(source_id) =
+                find_reusable_succeeded_task(conn, file_path, file_size, file_mtime.as_deref(), model, policy_signature)?
+            {
+                let new_id = clone_task_outputs_as_succeeded(
+                    conn,
+                    &source_id,
+                    file_path,
+                    file_size,
+                    file_mtime.as_deref(),
+                    model,
+                    word_lib_ver,
+                    policy_signature,
+                    &now,
+                )?;
+                result.task_ids.push(new_id.clone());
+                result.reused_ids.push(new_id);
+                continue;
+            }
         }
 
-        let id = Uuid::new_v4().to_string();
+        let id = new_local_task_id();
         let file_name = std::path::Path::new(file_path)
             .file_name()
             .and_then(|s| s.to_str())
@@ -186,9 +249,9 @@ pub fn insert_or_reuse_tasks(conn: &Connection, file_paths: &[String], model: &s
             .to_string();
         conn.execute(
             "INSERT INTO tasks (
-                id, file_path, file_name, status, model, violation_cnt, created_at, updated_at, retry_count
-             ) VALUES (?1, ?2, ?3, 'queued', ?4, 0, ?5, ?5, 0)",
-            params![id, file_path, file_name, model, now],
+                id, file_path, file_name, file_size, file_mtime, status, model, word_lib_ver, policy_signature, violation_cnt, created_at, updated_at, retry_count
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, 0, ?9, ?9, 0)",
+            params![id, file_path, file_name, file_size, file_mtime, model, word_lib_ver, policy_signature, now],
         )?;
         result.task_ids.push(id.clone());
         result.queued_ids.push(id);
@@ -196,29 +259,80 @@ pub fn insert_or_reuse_tasks(conn: &Connection, file_paths: &[String], model: &s
     Ok(result)
 }
 
-fn find_pending_task(conn: &Connection, file_path: &str, model: &str) -> Result<Option<String>> {
+fn find_pending_task(
+    conn: &Connection,
+    file_path: &str,
+    file_size: Option<i64>,
+    file_mtime: Option<&str>,
+    model: &str,
+    policy_signature: &str,
+) -> Result<Option<String>> {
     let id = conn
         .query_row(
             "SELECT id FROM tasks
-             WHERE file_path=?1 AND model=?2 AND archived_at IS NULL
+             WHERE file_path=?1
+               AND COALESCE(file_size, -1)=COALESCE(?2, -1)
+               AND COALESCE(file_mtime, '')=COALESCE(?3, '')
+               AND model=?4
+               AND COALESCE(policy_signature, '')=?5
+               AND archived_at IS NULL
                AND status IN ('queued','running')
              ORDER BY created_at DESC
              LIMIT 1",
-            params![file_path, model],
+            params![file_path, file_size, file_mtime, model, policy_signature],
             |r| r.get::<_, String>(0),
         )
         .optional()?;
     Ok(id)
 }
 
-fn find_reusable_succeeded_task(conn: &Connection, file_path: &str, model: &str) -> Result<Option<String>> {
+fn find_retryable_terminal_task(
+    conn: &Connection,
+    file_path: &str,
+    file_size: Option<i64>,
+    file_mtime: Option<&str>,
+    model: &str,
+    policy_signature: &str,
+) -> Result<Option<String>> {
     let id = conn
         .query_row(
             "SELECT id FROM tasks
-             WHERE file_path=?1 AND model=?2 AND status='succeeded'
+             WHERE file_path=?1
+               AND COALESCE(file_size, -1)=COALESCE(?2, -1)
+               AND COALESCE(file_mtime, '')=COALESCE(?3, '')
+               AND model=?4
+               AND COALESCE(policy_signature, '')=?5
+               AND archived_at IS NULL
+               AND status IN ('failed','canceled')
              ORDER BY created_at DESC
              LIMIT 1",
-            params![file_path, model],
+            params![file_path, file_size, file_mtime, model, policy_signature],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    Ok(id)
+}
+
+fn find_reusable_succeeded_task(
+    conn: &Connection,
+    file_path: &str,
+    file_size: Option<i64>,
+    file_mtime: Option<&str>,
+    model: &str,
+    policy_signature: &str,
+) -> Result<Option<String>> {
+    let id = conn
+        .query_row(
+            "SELECT id FROM tasks
+             WHERE file_path=?1
+               AND COALESCE(file_size, -1)=COALESCE(?2, -1)
+               AND COALESCE(file_mtime, '')=COALESCE(?3, '')
+               AND model=?4
+               AND COALESCE(policy_signature, '')=?5
+               AND status='succeeded'
+             ORDER BY created_at DESC
+             LIMIT 1",
+            params![file_path, file_size, file_mtime, model, policy_signature],
             |r| r.get::<_, String>(0),
         )
         .optional()?;
@@ -229,10 +343,14 @@ fn clone_task_outputs_as_succeeded(
     conn: &Connection,
     source_task_id: &str,
     file_path: &str,
+    file_size: Option<i64>,
+    file_mtime: Option<&str>,
     model: &str,
+    word_lib_ver: &str,
+    policy_signature: &str,
     now: &str,
 ) -> Result<String> {
-    let id = Uuid::new_v4().to_string();
+    let id = new_local_task_id();
     let file_name = std::path::Path::new(file_path)
         .file_name()
         .and_then(|s| s.to_str())
@@ -241,15 +359,15 @@ fn clone_task_outputs_as_succeeded(
 
     conn.execute(
         "INSERT INTO tasks (
-            id, file_path, file_name, status, phase, backend, model, word_lib_ver,
+            id, file_path, file_name, file_size, file_mtime, status, phase, backend, model, word_lib_ver, policy_signature,
             violation_cnt, max_violation_severity, created_at, updated_at, finished_at, retry_count
          )
          SELECT
-            ?1, ?2, ?3, 'succeeded', 'done', backend, ?4, word_lib_ver,
-            violation_cnt, COALESCE(max_violation_severity, 0), ?5, ?5, ?5, 0
+            ?1, ?2, ?3, ?4, ?5, 'succeeded', 'done', backend, ?6, ?7, ?8,
+            violation_cnt, COALESCE(max_violation_severity, 0), ?9, ?9, ?9, 0
          FROM tasks
-         WHERE id = ?6",
-        params![id, file_path, file_name, model, now, source_task_id],
+         WHERE id = ?10",
+        params![id, file_path, file_name, file_size, file_mtime, model, word_lib_ver, policy_signature, now, source_task_id],
     )?;
 
     conn.execute(
@@ -285,7 +403,7 @@ fn clone_task_outputs_as_succeeded(
 
 pub fn list_tasks(conn: &Connection, query: &TaskListQuery) -> Result<Vec<TaskRow>> {
     let mut sql = String::from(
-        "SELECT id, file_name, file_path, status, phase, error_code, error_msg, violation_cnt, COALESCE(max_violation_severity,0), retry_count, created_at, model, archived_at, archive_reason
+        "SELECT id, file_name, file_path, file_size, file_mtime, status, phase, error_code, error_msg, violation_cnt, COALESCE(max_violation_severity,0), retry_count, created_at, model, word_lib_ver, policy_signature, archived_at, archive_reason
          FROM tasks
          WHERE 1 = 1",
     );
@@ -302,17 +420,21 @@ pub fn list_tasks(conn: &Connection, query: &TaskListQuery) -> Result<Vec<TaskRo
                 id: r.get(0)?,
                 file_name: r.get(1)?,
                 file_path: r.get(2)?,
-                status: r.get(3)?,
-                phase: r.get(4)?,
-                error_code: r.get(5)?,
-                error_msg: r.get(6)?,
-                violation_cnt: r.get(7)?,
-                max_violation_severity: r.get(8)?,
-                retry_count: r.get(9)?,
-                created_at: r.get(10)?,
-                model: r.get(11)?,
-                archived_at: r.get(12)?,
-                archive_reason: r.get(13)?,
+                file_size: r.get(3)?,
+                file_mtime: r.get(4)?,
+                status: r.get(5)?,
+                phase: r.get(6)?,
+                error_code: r.get(7)?,
+                error_msg: r.get(8)?,
+                violation_cnt: r.get(9)?,
+                max_violation_severity: r.get(10)?,
+                retry_count: r.get(11)?,
+                created_at: r.get(12)?,
+                model: r.get(13)?,
+                word_lib_ver: r.get(14)?,
+                policy_signature: r.get(15)?,
+                archived_at: r.get(16)?,
+                archive_reason: r.get(17)?,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -366,7 +488,7 @@ fn sanitize_statuses(statuses: &[String]) -> Vec<String> {
 
 pub fn get_task_detail(conn: &Connection, task_id: &str) -> Result<Option<TaskDetail>> {
     let mut stmt = conn.prepare(
-        "SELECT id, file_path, COALESCE(model, 'small') as model, status, created_at
+        "SELECT id, file_path, file_size, file_mtime, COALESCE(model, 'small') as model, word_lib_ver, policy_signature, status, created_at
          FROM tasks WHERE id = ?1 LIMIT 1",
     )?;
     let mut rows = stmt.query(params![task_id])?;
@@ -374,9 +496,13 @@ pub fn get_task_detail(conn: &Connection, task_id: &str) -> Result<Option<TaskDe
         Ok(Some(TaskDetail {
             id: r.get(0)?,
             file_path: r.get(1)?,
-            model: r.get(2)?,
-            status: r.get(3)?,
-            created_at: r.get(4)?,
+            file_size: r.get(2)?,
+            file_mtime: r.get(3)?,
+            model: r.get(4)?,
+            word_lib_ver: r.get(5)?,
+            policy_signature: r.get(6)?,
+            status: r.get(7)?,
+            created_at: r.get(8)?,
         }))
     } else {
         Ok(None)
@@ -796,4 +922,89 @@ pub fn upsert_app_setting(conn: &Connection, key: &str, value: &str) -> Result<(
         params![key, value, now],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::schema::{apply_pragmas, create_tables};
+    use std::io::Write;
+
+    fn setup_conn() -> Connection {
+        let conn = Connection::open_in_memory().expect("open memory db");
+        apply_pragmas(&conn).expect("apply pragmas");
+        create_tables(&conn).expect("create tables");
+        conn
+    }
+
+    fn create_media_file(name: &str, content: &[u8]) -> String {
+        let path = std::env::temp_dir().join(format!("{}-{}.mp4", name, Uuid::new_v4()));
+        let mut file = std::fs::File::create(&path).expect("create media file");
+        file.write_all(content).expect("write media file");
+        path.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn insert_or_reuse_tasks_reuses_only_same_policy_signature() {
+        let conn = setup_conn();
+        let file_path = create_media_file("reuse", b"v1");
+
+        let first = insert_or_reuse_tasks(&conn, std::slice::from_ref(&file_path), "small", "wordlib-v1", "sig-a", "smart_detect")
+            .expect("first insert");
+        assert_eq!(first.queued_ids.len(), 1);
+
+        conn.execute(
+            "UPDATE tasks SET status='succeeded', phase='done', updated_at=?1, finished_at=?1 WHERE id=?2",
+            params![Utc::now().to_rfc3339(), first.task_ids[0].clone()],
+        )
+        .expect("mark success");
+
+        let reused = insert_or_reuse_tasks(&conn, std::slice::from_ref(&file_path), "small", "wordlib-v1", "sig-a", "smart_detect")
+            .expect("reuse insert");
+        assert_eq!(reused.reused_ids.len(), 1);
+
+        let forced_new = insert_or_reuse_tasks(&conn, std::slice::from_ref(&file_path), "small", "wordlib-v1", "sig-b", "smart_detect")
+            .expect("policy miss insert");
+        assert_eq!(forced_new.queued_ids.len(), 1);
+        assert_eq!(forced_new.reused_ids.len(), 0);
+    }
+
+    #[test]
+    fn insert_or_reuse_tasks_supports_force_recheck_and_failed_retry() {
+        let conn = setup_conn();
+        let file_path = create_media_file("retry", b"v2");
+
+        let first = insert_or_reuse_tasks(&conn, std::slice::from_ref(&file_path), "small", "wordlib-v1", "sig-a", "smart_detect")
+            .expect("first insert");
+        let first_id = first.task_ids[0].clone();
+        conn.execute(
+            "UPDATE tasks SET status='failed', updated_at=?1 WHERE id=?2",
+            params![Utc::now().to_rfc3339(), first_id.clone()],
+        )
+        .expect("mark failed");
+
+        let failed_retry = insert_or_reuse_tasks(
+            &conn,
+            std::slice::from_ref(&file_path),
+            "small",
+            "wordlib-v1",
+            "sig-a",
+            "failed_retry",
+        )
+        .expect("failed retry");
+        assert_eq!(failed_retry.task_ids, vec![first_id.clone()]);
+        assert_eq!(failed_retry.queued_ids, vec![first_id.clone()]);
+
+        let force_recheck = insert_or_reuse_tasks(
+            &conn,
+            std::slice::from_ref(&file_path),
+            "small",
+            "wordlib-v1",
+            "sig-a",
+            "force_recheck",
+        )
+        .expect("force recheck");
+        assert_eq!(force_recheck.queued_ids.len(), 1);
+        assert_ne!(force_recheck.queued_ids[0], first_id);
+    }
 }

@@ -90,7 +90,7 @@ export function TaskCenterPanel({
             导出选中（{selectedTaskIds.size}）
           </button>
           <button type="button" onClick={onRetrySelected} disabled={selectedTaskIds.size === 0}>
-            批量重试
+            批量失败重试
           </button>
           <button type="button" onClick={onArchiveSelected} disabled={selectedTaskIds.size === 0}>
             归档选中
@@ -152,6 +152,7 @@ export function TaskCenterPanel({
                     <span className={`badge badge-${task.status}`}>{statusLabel(task.status)}</span>
                     {task.archivedAt && <span className="badge badge-archived">历史</span>}
                     <span className="violation-count">违规词: {task.violationCnt ?? 0}</span>
+                    {task.wordLibVer && <span className="muted">词库: {task.wordLibVer}</span>}
                     {(task.maxViolationSeverity ?? 0) > 0 && (
                       <span className={`sev-badge sev-${severityClass(task.maxViolationSeverity)}`}>
                         最高: {severityLabel(task.maxViolationSeverity)}
@@ -179,7 +180,7 @@ export function TaskCenterPanel({
 
                     {(task.status === "failed" || task.status === "canceled") && (
                       <button type="button" onClick={() => onRetryTask(task.id)}>
-                        重试
+                        失败重试
                       </button>
                     )}
 
